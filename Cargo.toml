@@ -3,7 +3,10 @@ members = [
     "crates/guardian-core",
     "crates/guardian-dns",
     "crates/guardian-filter",
+    "crates/guardian-gravity",
     "crates/guardian-metrics",
+    "crates/guardian-store",
+    "crates/guardian-api",
 ]
 resolver = "2"
 
@@ -24,6 +27,7 @@ ahash = "0.8"
 # Config
 config = "0.14"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 
 # Observability
@@ -34,11 +38,25 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2"
 anyhow = "1"
 
+# HTTP
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+# Storage
+tikv-client = "0.4"
+
+# gRPC
+tonic = "0.10"
+prost = "0.12"
+tonic-build = "0.10"
+
 # Internal crates
 guardian-core = { path = "crates/guardian-core" }
 guardian-dns = { path = "crates/guardian-dns" }
 guardian-filter = { path = "crates/guardian-filter" }
+guardian-gravity = { path = "crates/guardian-gravity" }
 guardian-metrics = { path = "crates/guardian-metrics" }
+guardian-store = { path = "crates/guardian-store" }
+guardian-api = { path = "crates/guardian-api" }
 
 [package]
 name = "guardian-dns-bin"
@@ -53,7 +71,10 @@ path = "src/main.rs"
 guardian-core = { workspace = true }
 guardian-dns = { workspace = true }
 guardian-filter = { workspace = true }
+guardian-gravity = { workspace = true }
 guardian-metrics = { workspace = true }
+guardian-store = { workspace = true }
+guardian-api = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

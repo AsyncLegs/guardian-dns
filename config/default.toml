@@ -10,3 +10,17 @@ mode = "null"
 
 [blocklist]
 file = "config/blocklist.txt"
+refresh_interval_secs = 86400
+
+# [[blocklist.sources]]
+# name = "StevenBlack"
+# url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+# format = "hosts"
+
+[store]
+enabled = false
+pd_endpoints = ["127.0.0.1:2379"]
+
+[api]
+enabled = true
+listen = "0.0.0.0:50051"

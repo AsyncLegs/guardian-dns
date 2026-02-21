@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Create and run the DNS server
-    let server = DnsServer::new(config).context("failed to initialize DNS server")?;
+    let server = DnsServer::new(config).await.context("failed to initialize DNS server")?;
     server.run().await?;
 
     Ok(())

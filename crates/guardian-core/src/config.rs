@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -8,6 +8,10 @@ pub struct GuardianConfig {
     pub upstream: UpstreamConfig,
     pub blocking: BlockingConfig,
     pub blocklist: BlocklistConfig,
+    #[serde(default)]
+    pub store: StoreConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +43,69 @@ pub enum BlockMode {
 pub struct BlocklistConfig {
     /// Path to a local blocklist file (one domain per line or hosts format)
     pub file: Option<PathBuf>,
+    /// Remote blocklist sources
+    #[serde(default)]
+    pub sources: Vec<BlocklistSource>,
+    /// How often to refresh remote sources (in seconds). Default: 86400 (24h)
+    #[serde(default = "default_refresh_interval")]
+    pub refresh_interval_secs: u64,
+}
+
+fn default_refresh_interval() -> u64 {
+    86400
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlocklistSource {
+    /// Human-readable name for logging
+    pub name: String,
+    /// URL to download from
+    pub url: String,
+    /// Format of the list
+    #[serde(default)]
+    pub format: SourceFormat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceFormat {
+    #[default]
+    Auto,
+    Hosts,
+    Domains,
+    Abp,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StoreConfig {
+    pub enabled: bool,
+    pub pd_endpoints: Vec<String>,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pd_endpoints: vec!["127.0.0.1:2379".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:50051".parse().unwrap(),
+        }
+    }
 }
 
 impl GuardianConfig {

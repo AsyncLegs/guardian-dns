@@ -69,12 +69,96 @@ dig @127.0.0.1 -p 5353 sub.doubleclick.net
 dig @127.0.0.1 -p 5353 +tcp example.com
 ```
 
-### Що далі (Фаза 2)
+---
 
-- Крейт `guardian-gravity`: завантаження блоклістів з URL (StevenBlack тощо)
-- Парсери для форматів hosts, простих доменів та ABP-фільтрів
-- Періодичне оновлення за розкладом через `tokio::time::interval`
-- Гаряче перезавантаження через `BlocklistStore::swap()`
+## Фаза 2 — Gravity, Store, gRPC API
+
+### Що було зроблено
+
+Три нові крейти: `guardian-gravity` (завантаження та парсинг блоклістів), `guardian-store` (TiKV-сховище), `guardian-api` (gRPC-сервер для повного керування системою). Protobuf-визначення у `proto/guardian/guardian.proto`.
+
+### Архітектурні рішення
+
+**GravityService як фоновий tokio-таск**: Запускається разом з UDP/TCP-слухачами через `tokio::try_join!`. При старті одразу завантажує блоклісти (локальний файл + remote джерела), потім оновлює за розкладом (`tokio::time::interval`, за замовчуванням 24 години). Помилки окремих джерел логуються, але не зупиняють весь процес оновлення.
+
+**Три формати парсингу**: Hosts (`0.0.0.0 domain`), plain domain list, ABP-фільтри (`||domain^`). ABP-парсер витягує лише доменні правила, ігнорує element hiding, URL-патерни та regex. Підтримка виключень (`@@||domain^`). Автодетект формату за першими 20 рядками.
+
+**TiKV як опціональне сховище**: `GuardianStore` — обгортка навколо `tikv_client::RawClient`. Prefix-based ключі (`guardian:config:*`, `guardian:sources:*`, `guardian:blocklist:*`, `guardian:querylog:*`, `guardian:allowlist:*`, `guardian:denylist:*`). Якщо TiKV недоступний — сервер працює без персистентності (graceful fallback).
+
+**gRPC API через tonic**: Повний `GuardianService` з 17 RPC-методами: статус, метрики, керування джерелами блоклістів, конфігурація, allowlist/denylist, журнал запитів, кеш. Методи, що потребують TiKV, повертають `UNAVAILABLE` якщо store не підключений. Protobuf компілюється через `tonic-build` + `protoc`.
+
+**DnsServer::new() став async**: Через підключення до TiKV при ініціалізації.
+
+### Структура крейтів
+
+| Крейт | Призначення |
+|-------|-------------|
+| `guardian-core` | Конфігурація (TOML + env), типи, помилки. Додано: `BlocklistSource`, `SourceFormat`, `StoreConfig`, `ApiConfig` |
+| `guardian-filter` | `BlocklistStore`, `FilterEngine`, парсер блоклістів (незмінений) |
+| `guardian-gravity` | **Новий.** Парсери (hosts, domains, ABP), HTTP-завантажувач (`reqwest`), `GravityService` (fetch → parse → merge → swap) |
+| `guardian-store` | **Новий.** `GuardianStore` (TiKV RawClient), репозиторії для blocklist, config, metrics, query log, allowlist, denylist |
+| `guardian-api` | **Новий.** gRPC-сервер (`tonic`), `GuardianServiceImpl` — повне керування системою |
+| `guardian-metrics` | `DnsCounters`, `CounterSnapshot` |
+| `guardian-dns` | UDP/TCP, `QueryHandler`, `ResponseCache`, `UpstreamResolver`. Тепер запускає gravity + gRPC як додаткові таски |
+
+### Конфігурація (нові секції)
+
+```toml
+[blocklist]
+file = "config/blocklist.txt"
+refresh_interval_secs = 86400
+
+[[blocklist.sources]]
+name = "StevenBlack"
+url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+format = "hosts"
+
+[store]
+enabled = false
+pd_endpoints = ["127.0.0.1:2379"]
+
+[api]
+enabled = true
+listen = "0.0.0.0:50051"
+```
+
+### Тестування
+
+25 тестів загалом:
+- 5 у `guardian-filter` (Фаза 1, незмінені)
+- 20 у `guardian-gravity`:
+  - `parser::hosts` — 5 тестів (hosts-формат, localhost, коментарі, регістр, ігнорування plain)
+  - `parser::domain_list` — 5 тестів (базові домени, інлайн-коментарі, без крапки, регістр)
+  - `parser::abp` — 7 тестів (блокування, виключення, опції, коментарі, element hiding, шляхи, без `^`)
+  - `parser::mod` — 3 тести (автодетект hosts, ABP, domains)
+
+### gRPC перевірка
+
+```bash
+# Запуск сервера
+cargo run
+
+# Статус
+grpcurl -plaintext localhost:50051 guardian.GuardianService/GetStatus
+
+# Метрики
+grpcurl -plaintext localhost:50051 guardian.GuardianService/GetMetrics
+
+# Конфігурація
+grpcurl -plaintext localhost:50051 guardian.GuardianService/GetConfig
+
+# Кеш
+grpcurl -plaintext localhost:50051 guardian.GuardianService/GetCacheStats
+grpcurl -plaintext localhost:50051 guardian.GuardianService/FlushCache
+```
+
+### Що далі (Фаза 3)
+
+- `guardian-web`: веб-дашборд (Leptos або Dioxus)
+- DoT/DoH підтримка через `hickory-server`
+- Інтеграція allowlist/denylist у `FilterEngine::decide()`
+- Логування DNS-запитів у TiKV з QueryHandler
+- Метрики Prometheus endpoint
 
 ---
 
@@ -91,3 +175,7 @@ dig @127.0.0.1 -p 5353 +tcp example.com
 | `config` | 0.14 | Завантаження конфігурації з TOML + змінних середовища |
 | `tracing` | 0.1 | Структуроване логування |
 | `thiserror` / `anyhow` | 2.x / 1.x | Обробка помилок |
+| `reqwest` | 0.12 | HTTP(S)-завантаження блоклістів (rustls-tls) |
+| `tikv-client` | 0.4 | Клієнт для TiKV (RawClient) |
+| `tonic` | 0.10 | gRPC-сервер |
+| `prost` | 0.12 | Protobuf серіалізація |

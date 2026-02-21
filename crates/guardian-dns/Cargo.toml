@@ -5,8 +5,11 @@ edition = "2021"
 
 [dependencies]
 guardian-core = { workspace = true }
+guardian-api = { workspace = true }
 guardian-filter = { workspace = true }
+guardian-gravity = { workspace = true }
 guardian-metrics = { workspace = true }
+guardian-store = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
 tokio = { workspace = true }
