@@ -755,6 +755,7 @@ dependencies = [
 name = "guardian-dns"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "dashmap",
  "guardian-api",

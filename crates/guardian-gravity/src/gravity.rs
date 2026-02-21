@@ -4,7 +4,7 @@ use guardian_core::config::BlocklistConfig;
 use guardian_filter::BlocklistStore;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::downloader;
@@ -13,11 +13,20 @@ use crate::parser;
 pub struct GravityService {
     config: BlocklistConfig,
     store: Arc<BlocklistStore>,
+    force_rx: mpsc::Receiver<()>,
 }
 
 impl GravityService {
-    pub fn new(config: BlocklistConfig, store: Arc<BlocklistStore>) -> Self {
-        Self { config, store }
+    pub fn new(
+        config: BlocklistConfig,
+        store: Arc<BlocklistStore>,
+        force_rx: mpsc::Receiver<()>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            force_rx,
+        }
     }
 
     /// Perform a single update cycle: fetch all sources, parse, merge, swap.
@@ -71,33 +80,43 @@ impl GravityService {
     }
 
     /// Run the gravity service as a background loop.
-    /// Performs an immediate update, then repeats at the configured interval.
-    pub async fn run(self) -> Result<()> {
+    /// Performs an immediate update, then repeats at the configured interval
+    /// or when a force_update signal is received.
+    pub async fn run(mut self) -> Result<()> {
         // Initial load
         if let Err(e) = self.update().await {
             error!(error = %e, "initial gravity update failed");
         }
 
-        if self.config.sources.is_empty() {
-            info!("no remote blocklist sources configured, gravity service idle");
-            std::future::pending::<()>().await;
-            return Ok(());
-        }
-
         let interval_secs = self.config.refresh_interval_secs;
-        let mut interval = time::interval(Duration::from_secs(interval_secs));
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         interval.tick().await; // consume the immediate first tick
 
-        info!(
-            interval_secs = interval_secs,
-            sources = self.config.sources.len(),
-            "gravity service running"
-        );
+        if self.config.sources.is_empty() {
+            info!("no remote blocklist sources configured, waiting for force_update signals");
+        } else {
+            info!(
+                interval_secs = interval_secs,
+                sources = self.config.sources.len(),
+                "gravity service running"
+            );
+        }
 
         loop {
-            interval.tick().await;
-            if let Err(e) = self.update().await {
-                error!(error = %e, "gravity update failed");
+            tokio::select! {
+                _ = interval.tick() => {
+                    if !self.config.sources.is_empty() {
+                        if let Err(e) = self.update().await {
+                            error!(error = %e, "gravity update failed");
+                        }
+                    }
+                }
+                Some(()) = self.force_rx.recv() => {
+                    info!("force update requested");
+                    if let Err(e) = self.update().await {
+                        error!(error = %e, "forced gravity update failed");
+                    }
+                }
             }
         }
     }

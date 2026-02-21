@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
 
 use guardian_core::config::{BlocklistSource, SourceFormat};
-use guardian_filter::BlocklistStore;
+use guardian_filter::{BlocklistStore, DomainSet};
 use guardian_metrics::DnsCounters;
 use guardian_store::GuardianStore;
 
@@ -14,12 +15,15 @@ use crate::proto::*;
 /// Shared state for the gRPC service.
 pub struct ServiceState {
     pub blocklist: Arc<BlocklistStore>,
+    pub allowlist: Arc<DomainSet>,
+    pub denylist: Arc<DomainSet>,
     pub counters: Arc<DnsCounters>,
     pub store: Option<Arc<GuardianStore>>,
     pub cache_len: Arc<dyn Fn() -> usize + Send + Sync>,
     pub cache_flush: Arc<dyn Fn() + Send + Sync>,
     pub started_at: Instant,
     pub config: guardian_core::GuardianConfig,
+    pub force_update_tx: mpsc::Sender<()>,
 }
 
 pub struct GuardianServiceImpl {
@@ -124,12 +128,15 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         _req: Request<Empty>,
     ) -> Result<Response<UpdateResponse>, Status> {
-        // Force update is a placeholder — in a full implementation,
-        // we'd signal the GravityService to run update() immediately.
-        // For now, return current blocklist size.
+        self.state
+            .force_update_tx
+            .send(())
+            .await
+            .map_err(|_| Status::internal("gravity service not running"))?;
+        info!("force update signaled via gRPC");
         let resp = UpdateResponse {
             total_domains: self.state.blocklist.len() as u64,
-            sources_fetched: 0,
+            sources_fetched: self.state.config.blocklist.sources.len() as u32,
         };
         Ok(Response::new(resp))
     }
@@ -171,11 +178,7 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         _req: Request<Empty>,
     ) -> Result<Response<DomainListResponse>, Status> {
-        let store = self.require_store()?;
-        let domains = store
-            .list_allowlist()
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let domains = self.state.allowlist.list();
         Ok(Response::new(DomainListResponse { domains }))
     }
 
@@ -183,13 +186,19 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         req: Request<DomainRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let store = self.require_store()?;
         let domain = req.into_inner().domain;
-        store
-            .add_to_allowlist(&domain)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        info!(domain = %domain, "added to allowlist via gRPC");
+
+        // Update in-memory set (takes effect immediately)
+        self.state.allowlist.add(domain.clone());
+
+        // Persist to TiKV if available
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.add_to_allowlist(&domain).await {
+                warn!(error = %e, "failed to persist allowlist to TiKV");
+            }
+        }
+
+        info!(domain = %domain, "added to allowlist");
         Ok(Response::new(Empty {}))
     }
 
@@ -197,13 +206,16 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         req: Request<DomainRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let store = self.require_store()?;
         let domain = req.into_inner().domain;
-        store
-            .remove_from_allowlist(&domain)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        info!(domain = %domain, "removed from allowlist via gRPC");
+        self.state.allowlist.remove(&domain);
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_from_allowlist(&domain).await {
+                warn!(error = %e, "failed to persist allowlist removal to TiKV");
+            }
+        }
+
+        info!(domain = %domain, "removed from allowlist");
         Ok(Response::new(Empty {}))
     }
 
@@ -211,11 +223,7 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         _req: Request<Empty>,
     ) -> Result<Response<DomainListResponse>, Status> {
-        let store = self.require_store()?;
-        let domains = store
-            .list_denylist()
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let domains = self.state.denylist.list();
         Ok(Response::new(DomainListResponse { domains }))
     }
 
@@ -223,13 +231,19 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         req: Request<DomainRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let store = self.require_store()?;
         let domain = req.into_inner().domain;
-        store
-            .add_to_denylist(&domain)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        info!(domain = %domain, "added to denylist via gRPC");
+
+        // Update in-memory set (takes effect immediately)
+        self.state.denylist.add(domain.clone());
+
+        // Persist to TiKV if available
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.add_to_denylist(&domain).await {
+                warn!(error = %e, "failed to persist denylist to TiKV");
+            }
+        }
+
+        info!(domain = %domain, "added to denylist");
         Ok(Response::new(Empty {}))
     }
 
@@ -237,13 +251,16 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         req: Request<DomainRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let store = self.require_store()?;
         let domain = req.into_inner().domain;
-        store
-            .remove_from_denylist(&domain)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        info!(domain = %domain, "removed from denylist via gRPC");
+        self.state.denylist.remove(&domain);
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_from_denylist(&domain).await {
+                warn!(error = %e, "failed to persist denylist removal to TiKV");
+            }
+        }
+
+        info!(domain = %domain, "removed from denylist");
         Ok(Response::new(Empty {}))
     }
 

@@ -2,11 +2,13 @@ use guardian_core::config::BlockMode;
 use guardian_core::{FilterDecision, QueryContext, QueryType};
 use guardian_filter::FilterEngine;
 use guardian_metrics::DnsCounters;
+use guardian_store::query_log::QueryLogEntry;
+use guardian_store::GuardianStore;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 use crate::cache::{self, CacheKey, ResponseCache};
@@ -16,15 +18,17 @@ use crate::response::{build_block_response, build_servfail_response};
 /// The central query handler that implements the DNS pipeline:
 /// 1. Parse query
 /// 2. Check cache
-/// 3. Check filter engine (blocklist)
+/// 3. Check filter engine (allowlist → denylist → blocklist)
 /// 4. Forward to upstream
 /// 5. Cache response
+/// 6. Log query (async, non-blocking)
 pub struct QueryHandler {
     filter: Arc<FilterEngine>,
     resolver: Arc<UpstreamResolver>,
     cache: Arc<ResponseCache>,
     counters: Arc<DnsCounters>,
     block_mode: BlockMode,
+    store: Option<Arc<GuardianStore>>,
 }
 
 impl QueryHandler {
@@ -34,6 +38,7 @@ impl QueryHandler {
         cache: Arc<ResponseCache>,
         counters: Arc<DnsCounters>,
         block_mode: BlockMode,
+        store: Option<Arc<GuardianStore>>,
     ) -> Self {
         Self {
             filter,
@@ -41,6 +46,7 @@ impl QueryHandler {
             cache,
             counters,
             block_mode,
+            store,
         }
     }
 
@@ -80,11 +86,11 @@ impl QueryHandler {
         if let Some(cached) = self.cache.get(&cache_key) {
             self.counters.inc_cached();
             debug!(domain = %domain, "cache hit");
-            // Update the ID to match the request
+            self.log_query(&domain, &query_type, &client_addr, "cached", None);
             return update_response_id(&cached, request.id());
         }
 
-        // 2. Check filter engine
+        // 2. Check filter engine (allowlist → denylist → blocklist)
         let ctx = QueryContext {
             domain: domain.clone(),
             query_type,
@@ -97,12 +103,14 @@ impl QueryHandler {
             FilterDecision::Block { ref reason } => {
                 self.counters.inc_blocked();
                 info!(domain = %domain, client = %client_addr, reason = %reason, "blocked");
+                self.log_query(&domain, &query_type, &client_addr, "blocked", None);
                 let response = build_block_response(&request, &self.block_mode);
                 return response.to_bytes().unwrap_or_default();
             }
-            FilterDecision::Allow | FilterDecision::Allowlisted => {
-                // Continue to upstream
+            FilterDecision::Allowlisted => {
+                debug!(domain = %domain, "allowlisted, bypassing filter");
             }
+            FilterDecision::Allow => {}
         }
 
         // 3. Forward to upstream
@@ -116,14 +124,51 @@ impl QueryHandler {
                     let ttl = cache::extract_ttl(&response_msg);
                     self.cache.insert(cache_key, &response_bytes, ttl);
                 }
+                let action = if matches!(decision, FilterDecision::Allowlisted) {
+                    "allowlisted"
+                } else {
+                    "allowed"
+                };
+                self.log_query(&domain, &query_type, &client_addr, action, None);
                 response_bytes
             }
             Err(e) => {
                 warn!(domain = %domain, error = %e, "upstream resolution failed");
+                self.log_query(&domain, &query_type, &client_addr, "error", None);
                 build_servfail_response(&request)
                     .to_bytes()
                     .unwrap_or_default()
             }
+        }
+    }
+
+    /// Log a DNS query to TiKV asynchronously (fire-and-forget).
+    fn log_query(
+        &self,
+        domain: &str,
+        query_type: &QueryType,
+        client_addr: &SocketAddr,
+        action: &str,
+        upstream: Option<&str>,
+    ) {
+        if let Some(ref store) = self.store {
+            let entry = QueryLogEntry {
+                timestamp: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                domain: domain.to_string(),
+                query_type: format!("{:?}", query_type),
+                client_addr: client_addr.to_string(),
+                action: action.to_string(),
+                upstream: upstream.map(|s| s.to_string()),
+            };
+            let store = Arc::clone(store);
+            tokio::spawn(async move {
+                if let Err(e) = store.log_query(&entry).await {
+                    debug!(error = %e, "failed to log query to TiKV");
+                }
+            });
         }
     }
 }
