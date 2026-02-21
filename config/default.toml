@@ -1,0 +1,12 @@
+[dns]
+listen_udp = "0.0.0.0:5353"
+listen_tcp = "0.0.0.0:5353"
+
+[upstream]
+servers = ["1.1.1.1:53", "8.8.8.8:53"]
+
+[blocking]
+mode = "null"
+
+[blocklist]
+file = "config/blocklist.txt"

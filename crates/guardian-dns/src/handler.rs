@@ -1,0 +1,156 @@
+use guardian_core::config::BlockMode;
+use guardian_core::{FilterDecision, QueryContext, QueryType};
+use guardian_filter::FilterEngine;
+use guardian_metrics::DnsCounters;
+use hickory_proto::op::Message;
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+use tracing::{debug, info, warn};
+
+use crate::cache::{self, CacheKey, ResponseCache};
+use crate::resolver::UpstreamResolver;
+use crate::response::{build_block_response, build_servfail_response};
+
+/// The central query handler that implements the DNS pipeline:
+/// 1. Parse query
+/// 2. Check cache
+/// 3. Check filter engine (blocklist)
+/// 4. Forward to upstream
+/// 5. Cache response
+pub struct QueryHandler {
+    filter: Arc<FilterEngine>,
+    resolver: Arc<UpstreamResolver>,
+    cache: Arc<ResponseCache>,
+    counters: Arc<DnsCounters>,
+    block_mode: BlockMode,
+}
+
+impl QueryHandler {
+    pub fn new(
+        filter: Arc<FilterEngine>,
+        resolver: Arc<UpstreamResolver>,
+        cache: Arc<ResponseCache>,
+        counters: Arc<DnsCounters>,
+        block_mode: BlockMode,
+    ) -> Self {
+        Self {
+            filter,
+            resolver,
+            cache,
+            counters,
+            block_mode,
+        }
+    }
+
+    /// Handle a raw DNS query and return the raw response bytes.
+    pub async fn handle_query(&self, query_bytes: &[u8], client_addr: SocketAddr) -> Vec<u8> {
+        self.counters.inc_total();
+
+        // Parse the DNS message
+        let request = match Message::from_bytes(query_bytes) {
+            Ok(msg) => msg,
+            Err(e) => {
+                warn!(error = %e, "failed to parse DNS query");
+                return Vec::new();
+            }
+        };
+
+        let query = match request.queries().first() {
+            Some(q) => q,
+            None => {
+                warn!("DNS query with no questions");
+                return build_servfail_response(&request)
+                    .to_bytes()
+                    .unwrap_or_default();
+            }
+        };
+
+        let domain = query.name().to_string().trim_end_matches('.').to_lowercase();
+        let query_type_raw = query.query_type();
+        let query_type = map_query_type(query_type_raw);
+
+        let cache_key = CacheKey {
+            domain: domain.clone(),
+            query_type: query_type_raw.into(),
+        };
+
+        // 1. Check cache
+        if let Some(cached) = self.cache.get(&cache_key) {
+            self.counters.inc_cached();
+            debug!(domain = %domain, "cache hit");
+            // Update the ID to match the request
+            return update_response_id(&cached, request.id());
+        }
+
+        // 2. Check filter engine
+        let ctx = QueryContext {
+            domain: domain.clone(),
+            query_type,
+            client_addr: client_addr.ip(),
+            received_at: Instant::now(),
+        };
+
+        let decision = self.filter.decide(&ctx);
+        match decision {
+            FilterDecision::Block { ref reason } => {
+                self.counters.inc_blocked();
+                info!(domain = %domain, client = %client_addr, reason = %reason, "blocked");
+                let response = build_block_response(&request, &self.block_mode);
+                return response.to_bytes().unwrap_or_default();
+            }
+            FilterDecision::Allow | FilterDecision::Allowlisted => {
+                // Continue to upstream
+            }
+        }
+
+        // 3. Forward to upstream
+        self.counters.inc_forwarded();
+        debug!(domain = %domain, "forwarding to upstream");
+
+        match self.resolver.resolve(query_bytes).await {
+            Ok(response_bytes) => {
+                // Cache the response
+                if let Ok(response_msg) = Message::from_bytes(&response_bytes) {
+                    let ttl = cache::extract_ttl(&response_msg);
+                    self.cache.insert(cache_key, &response_bytes, ttl);
+                }
+                response_bytes
+            }
+            Err(e) => {
+                warn!(domain = %domain, error = %e, "upstream resolution failed");
+                build_servfail_response(&request)
+                    .to_bytes()
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
+fn map_query_type(rt: hickory_proto::rr::RecordType) -> QueryType {
+    match rt {
+        hickory_proto::rr::RecordType::A => QueryType::A,
+        hickory_proto::rr::RecordType::AAAA => QueryType::AAAA,
+        hickory_proto::rr::RecordType::CNAME => QueryType::CNAME,
+        hickory_proto::rr::RecordType::MX => QueryType::MX,
+        hickory_proto::rr::RecordType::TXT => QueryType::TXT,
+        hickory_proto::rr::RecordType::NS => QueryType::NS,
+        hickory_proto::rr::RecordType::SOA => QueryType::SOA,
+        hickory_proto::rr::RecordType::PTR => QueryType::PTR,
+        hickory_proto::rr::RecordType::SRV => QueryType::SRV,
+        other => QueryType::Other(u16::from(other)),
+    }
+}
+
+/// Update the transaction ID of a cached DNS response to match the new request.
+fn update_response_id(response: &[u8], new_id: u16) -> Vec<u8> {
+    if response.len() < 2 {
+        return response.to_vec();
+    }
+    let mut resp = response.to_vec();
+    let id_bytes = new_id.to_be_bytes();
+    resp[0] = id_bytes[0];
+    resp[1] = id_bytes[1];
+    resp
+}

@@ -1,0 +1,15 @@
+# Guardian DNS - Sample Blocklist
+# One domain per line, or hosts file format (0.0.0.0 domain)
+
+# Ad networks
+ads.example.com
+tracking.example.com
+analytics.badsite.com
+doubleclick.net
+ad.doubleclick.net
+pagead2.googlesyndication.com
+
+# Trackers
+pixel.facebook.com
+graph.facebook.com
+ads.twitter.com

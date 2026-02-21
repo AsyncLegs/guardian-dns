@@ -1,0 +1,60 @@
+[workspace]
+members = [
+    "crates/guardian-core",
+    "crates/guardian-dns",
+    "crates/guardian-filter",
+    "crates/guardian-metrics",
+]
+resolver = "2"
+
+[workspace.dependencies]
+# DNS
+hickory-proto = "0.25"
+hickory-server = { version = "0.25", features = ["dns-over-rustls"] }
+hickory-resolver = { version = "0.25", features = ["tokio"] }
+
+# Async
+tokio = { version = "1", features = ["full"] }
+
+# Blocklist
+dashmap = "6"
+arc-swap = "1"
+ahash = "0.8"
+
+# Config
+config = "0.14"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Errors
+thiserror = "2"
+anyhow = "1"
+
+# Internal crates
+guardian-core = { path = "crates/guardian-core" }
+guardian-dns = { path = "crates/guardian-dns" }
+guardian-filter = { path = "crates/guardian-filter" }
+guardian-metrics = { path = "crates/guardian-metrics" }
+
+[package]
+name = "guardian-dns-bin"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "guardian-dns"
+path = "src/main.rs"
+
+[dependencies]
+guardian-core = { workspace = true }
+guardian-dns = { workspace = true }
+guardian-filter = { workspace = true }
+guardian-metrics = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

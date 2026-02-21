@@ -1,0 +1,11 @@
+[package]
+name = "guardian-filter"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+guardian-core = { workspace = true }
+arc-swap = { workspace = true }
+ahash = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }

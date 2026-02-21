@@ -1,0 +1,12 @@
+[package]
+name = "guardian-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+config = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }

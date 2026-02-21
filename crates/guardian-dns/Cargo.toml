@@ -1,0 +1,15 @@
+[package]
+name = "guardian-dns"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+guardian-core = { workspace = true }
+guardian-filter = { workspace = true }
+guardian-metrics = { workspace = true }
+hickory-proto = { workspace = true }
+hickory-resolver = { workspace = true }
+tokio = { workspace = true }
+dashmap = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
