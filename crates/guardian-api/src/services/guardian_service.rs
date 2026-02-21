@@ -1,0 +1,307 @@
+use std::sync::Arc;
+use std::time::Instant;
+use tonic::{Request, Response, Status};
+use tracing::info;
+
+use guardian_core::config::{BlocklistSource, SourceFormat};
+use guardian_filter::BlocklistStore;
+use guardian_metrics::DnsCounters;
+use guardian_store::GuardianStore;
+
+use crate::proto::guardian_service_server::GuardianService;
+use crate::proto::*;
+
+/// Shared state for the gRPC service.
+pub struct ServiceState {
+    pub blocklist: Arc<BlocklistStore>,
+    pub counters: Arc<DnsCounters>,
+    pub store: Option<Arc<GuardianStore>>,
+    pub cache_len: Arc<dyn Fn() -> usize + Send + Sync>,
+    pub cache_flush: Arc<dyn Fn() + Send + Sync>,
+    pub started_at: Instant,
+    pub config: guardian_core::GuardianConfig,
+}
+
+pub struct GuardianServiceImpl {
+    state: Arc<ServiceState>,
+}
+
+impl GuardianServiceImpl {
+    pub fn new(state: Arc<ServiceState>) -> Self {
+        Self { state }
+    }
+}
+
+#[tonic::async_trait]
+impl GuardianService for GuardianServiceImpl {
+    async fn get_status(&self, _req: Request<Empty>) -> Result<Response<StatusResponse>, Status> {
+        let uptime = self.state.started_at.elapsed().as_secs();
+        let resp = StatusResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_secs: uptime,
+            blocklist_size: self.state.blocklist.len() as u64,
+            cache_size: (self.state.cache_len)() as u64,
+            block_mode: format!("{:?}", self.state.config.blocking.mode).to_lowercase(),
+            upstream_servers: self.state.config.upstream.servers.clone(),
+        };
+        Ok(Response::new(resp))
+    }
+
+    async fn get_metrics(&self, _req: Request<Empty>) -> Result<Response<MetricsResponse>, Status> {
+        let snap = self.state.counters.snapshot();
+        let resp = MetricsResponse {
+            total_queries: snap.total_queries,
+            blocked_queries: snap.blocked_queries,
+            cached_queries: snap.cached_queries,
+            forwarded_queries: snap.forwarded_queries,
+            blocked_percentage: snap.blocked_percentage(),
+        };
+        Ok(Response::new(resp))
+    }
+
+    async fn list_sources(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<SourceListResponse>, Status> {
+        let store = self.require_store()?;
+        let sources = store
+            .list_sources()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let protos: Vec<BlocklistSourceProto> = sources
+            .into_iter()
+            .map(|s| BlocklistSourceProto {
+                name: s.name,
+                url: s.url,
+                format: format!("{:?}", s.format).to_lowercase(),
+            })
+            .collect();
+        Ok(Response::new(SourceListResponse { sources: protos }))
+    }
+
+    async fn add_source(
+        &self,
+        req: Request<AddSourceRequest>,
+    ) -> Result<Response<SourceResponse>, Status> {
+        let store = self.require_store()?;
+        let r = req.into_inner();
+        let format = parse_source_format(&r.format);
+        let source = BlocklistSource {
+            name: r.name,
+            url: r.url,
+            format,
+        };
+        store
+            .save_source(&source)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(name = %source.name, "added blocklist source via gRPC");
+        let proto = BlocklistSourceProto {
+            name: source.name,
+            url: source.url,
+            format: r.format,
+        };
+        Ok(Response::new(SourceResponse {
+            source: Some(proto),
+        }))
+    }
+
+    async fn remove_source(
+        &self,
+        req: Request<RemoveSourceRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let store = self.require_store()?;
+        let name = req.into_inner().name;
+        store
+            .remove_source(&name)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(name = %name, "removed blocklist source via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn force_update(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<UpdateResponse>, Status> {
+        // Force update is a placeholder — in a full implementation,
+        // we'd signal the GravityService to run update() immediately.
+        // For now, return current blocklist size.
+        let resp = UpdateResponse {
+            total_domains: self.state.blocklist.len() as u64,
+            sources_fetched: 0,
+        };
+        Ok(Response::new(resp))
+    }
+
+    async fn get_config(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<ConfigResponse>, Status> {
+        let cfg = &self.state.config;
+        let resp = ConfigResponse {
+            block_mode: format!("{:?}", cfg.blocking.mode).to_lowercase(),
+            upstream_servers: cfg.upstream.servers.clone(),
+            listen_udp: cfg.dns.listen_udp.to_string(),
+            listen_tcp: cfg.dns.listen_tcp.to_string(),
+            refresh_interval_secs: cfg.blocklist.refresh_interval_secs,
+        };
+        Ok(Response::new(resp))
+    }
+
+    async fn set_block_mode(
+        &self,
+        req: Request<SetBlockModeRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let mode = req.into_inner().mode;
+        info!(mode = %mode, "set_block_mode requested (runtime change not yet supported)");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn set_upstream(
+        &self,
+        req: Request<SetUpstreamRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let servers = req.into_inner().servers;
+        info!(servers = ?servers, "set_upstream requested (runtime change not yet supported)");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn list_allowlist(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<DomainListResponse>, Status> {
+        let store = self.require_store()?;
+        let domains = store
+            .list_allowlist()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(DomainListResponse { domains }))
+    }
+
+    async fn add_to_allowlist(
+        &self,
+        req: Request<DomainRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let store = self.require_store()?;
+        let domain = req.into_inner().domain;
+        store
+            .add_to_allowlist(&domain)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(domain = %domain, "added to allowlist via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_from_allowlist(
+        &self,
+        req: Request<DomainRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let store = self.require_store()?;
+        let domain = req.into_inner().domain;
+        store
+            .remove_from_allowlist(&domain)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(domain = %domain, "removed from allowlist via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn list_denylist(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<DomainListResponse>, Status> {
+        let store = self.require_store()?;
+        let domains = store
+            .list_denylist()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(DomainListResponse { domains }))
+    }
+
+    async fn add_to_denylist(
+        &self,
+        req: Request<DomainRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let store = self.require_store()?;
+        let domain = req.into_inner().domain;
+        store
+            .add_to_denylist(&domain)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(domain = %domain, "added to denylist via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_from_denylist(
+        &self,
+        req: Request<DomainRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let store = self.require_store()?;
+        let domain = req.into_inner().domain;
+        store
+            .remove_from_denylist(&domain)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        info!(domain = %domain, "removed from denylist via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn get_query_log(
+        &self,
+        req: Request<QueryLogRequest>,
+    ) -> Result<Response<QueryLogResponse>, Status> {
+        let store = self.require_store()?;
+        let limit = req.into_inner().limit as usize;
+        let limit = if limit == 0 { 100 } else { limit };
+        let entries = store
+            .list_query_log(limit)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let proto_entries: Vec<crate::proto::QueryLogEntry> = entries
+            .into_iter()
+            .map(|e| crate::proto::QueryLogEntry {
+                timestamp: e.timestamp,
+                domain: e.domain,
+                query_type: e.query_type,
+                client_addr: e.client_addr,
+                action: e.action,
+            })
+            .collect();
+        Ok(Response::new(QueryLogResponse {
+            entries: proto_entries,
+        }))
+    }
+
+    async fn flush_cache(&self, _req: Request<Empty>) -> Result<Response<Empty>, Status> {
+        (self.state.cache_flush)();
+        info!("cache flushed via gRPC");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn get_cache_stats(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<CacheStatsResponse>, Status> {
+        let entries = (self.state.cache_len)() as u64;
+        Ok(Response::new(CacheStatsResponse { entries }))
+    }
+}
+
+impl GuardianServiceImpl {
+    fn require_store(&self) -> Result<&Arc<GuardianStore>, Status> {
+        self.state
+            .store
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("TiKV store is not configured"))
+    }
+}
+
+fn parse_source_format(s: &str) -> SourceFormat {
+    match s.to_lowercase().as_str() {
+        "hosts" => SourceFormat::Hosts,
+        "domains" => SourceFormat::Domains,
+        "abp" => SourceFormat::Abp,
+        _ => SourceFormat::Auto,
+    }
+}

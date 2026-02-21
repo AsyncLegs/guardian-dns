@@ -1,0 +1,18 @@
+[package]
+name = "guardian-gravity"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+guardian-core = { workspace = true }
+guardian-filter = { workspace = true }
+ahash = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+
+[dev-dependencies]
+wiremock = "0.6"
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

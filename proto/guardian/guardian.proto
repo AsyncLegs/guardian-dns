@@ -1,0 +1,139 @@
+syntax = "proto3";
+
+package guardian;
+
+service GuardianService {
+  // Status & Metrics
+  rpc GetStatus(Empty) returns (StatusResponse);
+  rpc GetMetrics(Empty) returns (MetricsResponse);
+
+  // Blocklist source management
+  rpc ListSources(Empty) returns (SourceListResponse);
+  rpc AddSource(AddSourceRequest) returns (SourceResponse);
+  rpc RemoveSource(RemoveSourceRequest) returns (Empty);
+  rpc ForceUpdate(Empty) returns (UpdateResponse);
+
+  // Configuration
+  rpc GetConfig(Empty) returns (ConfigResponse);
+  rpc SetBlockMode(SetBlockModeRequest) returns (Empty);
+  rpc SetUpstream(SetUpstreamRequest) returns (Empty);
+
+  // Allowlist / Denylist
+  rpc ListAllowlist(Empty) returns (DomainListResponse);
+  rpc AddToAllowlist(DomainRequest) returns (Empty);
+  rpc RemoveFromAllowlist(DomainRequest) returns (Empty);
+  rpc ListDenylist(Empty) returns (DomainListResponse);
+  rpc AddToDenylist(DomainRequest) returns (Empty);
+  rpc RemoveFromDenylist(DomainRequest) returns (Empty);
+
+  // Query log
+  rpc GetQueryLog(QueryLogRequest) returns (QueryLogResponse);
+
+  // Cache
+  rpc FlushCache(Empty) returns (Empty);
+  rpc GetCacheStats(Empty) returns (CacheStatsResponse);
+}
+
+message Empty {}
+
+// --- Status & Metrics ---
+
+message StatusResponse {
+  string version = 1;
+  uint64 uptime_secs = 2;
+  uint64 blocklist_size = 3;
+  uint64 cache_size = 4;
+  string block_mode = 5;
+  repeated string upstream_servers = 6;
+}
+
+message MetricsResponse {
+  uint64 total_queries = 1;
+  uint64 blocked_queries = 2;
+  uint64 cached_queries = 3;
+  uint64 forwarded_queries = 4;
+  double blocked_percentage = 5;
+}
+
+// --- Blocklist sources ---
+
+message BlocklistSourceProto {
+  string name = 1;
+  string url = 2;
+  string format = 3;
+}
+
+message SourceListResponse {
+  repeated BlocklistSourceProto sources = 1;
+}
+
+message AddSourceRequest {
+  string name = 1;
+  string url = 2;
+  string format = 3;
+}
+
+message SourceResponse {
+  BlocklistSourceProto source = 1;
+}
+
+message RemoveSourceRequest {
+  string name = 1;
+}
+
+message UpdateResponse {
+  uint64 total_domains = 1;
+  uint32 sources_fetched = 2;
+}
+
+// --- Configuration ---
+
+message ConfigResponse {
+  string block_mode = 1;
+  repeated string upstream_servers = 2;
+  string listen_udp = 3;
+  string listen_tcp = 4;
+  uint64 refresh_interval_secs = 5;
+}
+
+message SetBlockModeRequest {
+  string mode = 1; // "null" or "nxdomain"
+}
+
+message SetUpstreamRequest {
+  repeated string servers = 1;
+}
+
+// --- Allowlist / Denylist ---
+
+message DomainListResponse {
+  repeated string domains = 1;
+}
+
+message DomainRequest {
+  string domain = 1;
+}
+
+// --- Query log ---
+
+message QueryLogRequest {
+  uint32 limit = 1;
+}
+
+message QueryLogEntry {
+  uint64 timestamp = 1;
+  string domain = 2;
+  string query_type = 3;
+  string client_addr = 4;
+  string action = 5;
+}
+
+message QueryLogResponse {
+  repeated QueryLogEntry entries = 1;
+}
+
+// --- Cache ---
+
+message CacheStatsResponse {
+  uint64 entries = 1;
+}

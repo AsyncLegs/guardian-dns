@@ -1,0 +1,19 @@
+[package]
+name = "guardian-api"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+guardian-core = { workspace = true }
+guardian-filter = { workspace = true }
+guardian-gravity = { workspace = true }
+guardian-metrics = { workspace = true }
+guardian-store = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
