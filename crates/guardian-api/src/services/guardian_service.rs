@@ -1,16 +1,21 @@
 use std::sync::Arc;
 use std::time::Instant;
+
+use arc_swap::ArcSwap;
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
-use guardian_core::config::{BlocklistSource, SourceFormat};
+use guardian_core::config::{BlockMode, BlocklistSource, SourceFormat};
 use guardian_filter::{BlocklistStore, DomainSet};
 use guardian_metrics::DnsCounters;
 use guardian_store::GuardianStore;
 
 use crate::proto::guardian_service_server::GuardianService;
 use crate::proto::*;
+
+/// Callback type for swapping upstream resolver at runtime.
+pub type SetUpstreamFn = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
 /// Shared state for the gRPC service.
 pub struct ServiceState {
@@ -24,6 +29,8 @@ pub struct ServiceState {
     pub started_at: Instant,
     pub config: guardian_core::GuardianConfig,
     pub force_update_tx: mpsc::Sender<()>,
+    pub block_mode: Arc<ArcSwap<BlockMode>>,
+    pub set_upstream: SetUpstreamFn,
 }
 
 pub struct GuardianServiceImpl {
@@ -40,12 +47,13 @@ impl GuardianServiceImpl {
 impl GuardianService for GuardianServiceImpl {
     async fn get_status(&self, _req: Request<Empty>) -> Result<Response<StatusResponse>, Status> {
         let uptime = self.state.started_at.elapsed().as_secs();
+        let current_mode = self.state.block_mode.load();
         let resp = StatusResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: uptime,
             blocklist_size: self.state.blocklist.len() as u64,
             cache_size: (self.state.cache_len)() as u64,
-            block_mode: format!("{:?}", self.state.config.blocking.mode).to_lowercase(),
+            block_mode: format!("{:?}", *current_mode).to_lowercase(),
             upstream_servers: self.state.config.upstream.servers.clone(),
         };
         Ok(Response::new(resp))
@@ -145,13 +153,13 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         _req: Request<Empty>,
     ) -> Result<Response<ConfigResponse>, Status> {
-        let cfg = &self.state.config;
+        let current_mode = self.state.block_mode.load();
         let resp = ConfigResponse {
-            block_mode: format!("{:?}", cfg.blocking.mode).to_lowercase(),
-            upstream_servers: cfg.upstream.servers.clone(),
-            listen_udp: cfg.dns.listen_udp.to_string(),
-            listen_tcp: cfg.dns.listen_tcp.to_string(),
-            refresh_interval_secs: cfg.blocklist.refresh_interval_secs,
+            block_mode: format!("{:?}", *current_mode).to_lowercase(),
+            upstream_servers: self.state.config.upstream.servers.clone(),
+            listen_udp: self.state.config.dns.listen_udp.to_string(),
+            listen_tcp: self.state.config.dns.listen_tcp.to_string(),
+            refresh_interval_secs: self.state.config.blocklist.refresh_interval_secs,
         };
         Ok(Response::new(resp))
     }
@@ -160,8 +168,14 @@ impl GuardianService for GuardianServiceImpl {
         &self,
         req: Request<SetBlockModeRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let mode = req.into_inner().mode;
-        info!(mode = %mode, "set_block_mode requested (runtime change not yet supported)");
+        let mode_str = req.into_inner().mode;
+        let new_mode = match mode_str.to_lowercase().as_str() {
+            "null" => BlockMode::Null,
+            "nxdomain" => BlockMode::Nxdomain,
+            _ => return Err(Status::invalid_argument(format!("unknown block mode: {mode_str}"))),
+        };
+        self.state.block_mode.store(Arc::new(new_mode));
+        info!(mode = %mode_str, "block mode changed at runtime");
         Ok(Response::new(Empty {}))
     }
 
@@ -170,7 +184,12 @@ impl GuardianService for GuardianServiceImpl {
         req: Request<SetUpstreamRequest>,
     ) -> Result<Response<Empty>, Status> {
         let servers = req.into_inner().servers;
-        info!(servers = ?servers, "set_upstream requested (runtime change not yet supported)");
+        if servers.is_empty() {
+            return Err(Status::invalid_argument("at least one upstream server required"));
+        }
+        (self.state.set_upstream)(&servers)
+            .map_err(|e| Status::invalid_argument(format!("invalid upstream servers: {e}")))?;
+        info!(servers = ?servers, "upstream servers changed at runtime");
         Ok(Response::new(Empty {}))
     }
 

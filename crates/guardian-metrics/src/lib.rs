@@ -1,3 +1,6 @@
 pub mod counters;
+pub mod prometheus;
+pub mod server;
 
-pub use counters::{DnsCounters, CounterSnapshot};
+pub use counters::{CounterSnapshot, DnsCounters};
+pub use server::{run_metrics_server, MetricsState};

@@ -727,9 +727,9 @@ name = "guardian-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "guardian-core",
  "guardian-filter",
- "guardian-gravity",
  "guardian-metrics",
  "guardian-store",
  "prost",
@@ -757,6 +757,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "anyhow",
+ "arc-swap",
  "dashmap",
  "guardian-api",
  "guardian-core",
@@ -764,6 +765,7 @@ dependencies = [
  "guardian-gravity",
  "guardian-metrics",
  "guardian-store",
+ "guardian-web",
  "hickory-proto",
  "hickory-resolver",
  "tokio",
@@ -816,6 +818,11 @@ dependencies = [
 [[package]]
 name = "guardian-metrics"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "guardian-store"
@@ -827,6 +834,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tikv-client",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "guardian-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "guardian-core",
+ "guardian-filter",
+ "guardian-metrics",
+ "guardian-store",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

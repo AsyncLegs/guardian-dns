@@ -1,0 +1,56 @@
+services:
+  # ── TiKV Placement Driver ──────────────────────────────────
+  pd:
+    image: pingcap/pd:v8.1.0
+    command:
+      - --name=pd
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --data-dir=/data
+    volumes:
+      - pd-data:/data
+    ports:
+      - "2379:2379"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:2379/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── TiKV Storage Node ──────────────────────────────────────
+  tikv:
+    image: pingcap/tikv:v8.1.0
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv:20160
+      - --pd-endpoints=http://pd:2379
+      - --data-dir=/data
+    volumes:
+      - tikv-data:/data
+    depends_on:
+      pd:
+        condition: service_healthy
+
+  # ── Guardian DNS ───────────────────────────────────────────
+  guardian-dns:
+    build: .
+    ports:
+      - "5353:5353/udp"
+      - "5353:5353/tcp"
+      - "50051:50051"
+      - "8080:8080"
+      - "9153:9153"
+    volumes:
+      - ./config:/etc/guardian-dns/config
+    environment:
+      - RUST_LOG=info
+      - GUARDIAN_CONFIG=config/docker
+    depends_on:
+      - tikv
+    restart: unless-stopped
+
+volumes:
+  pd-data:
+  tikv-data:

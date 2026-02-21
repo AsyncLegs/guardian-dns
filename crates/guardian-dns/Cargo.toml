@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 guardian-core = { workspace = true }
 guardian-api = { workspace = true }
+guardian-web = { workspace = true }
 guardian-filter = { workspace = true }
 guardian-gravity = { workspace = true }
 guardian-metrics = { workspace = true }
@@ -15,5 +16,6 @@ hickory-resolver = { workspace = true }
 tokio = { workspace = true }
 ahash = { workspace = true }
 dashmap = { workspace = true }
+arc-swap = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "guardian-web"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+guardian-core = { workspace = true }
+guardian-filter = { workspace = true }
+guardian-metrics = { workspace = true }
+guardian-store = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+arc-swap = { workspace = true }

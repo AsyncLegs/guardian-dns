@@ -1,0 +1,39 @@
+[dns]
+listen_udp = "0.0.0.0:5353"
+listen_tcp = "0.0.0.0:5353"
+
+[upstream]
+servers = ["1.1.1.1:53", "8.8.8.8:53"]
+
+[blocking]
+mode = "null"
+
+[blocklist]
+file = "config/blocklist.txt"
+refresh_interval_secs = 86400
+
+# [[blocklist.sources]]
+# name = "StevenBlack"
+# url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+# format = "hosts"
+
+[store]
+enabled = true
+pd_endpoints = ["pd:2379"]
+
+[api]
+enabled = true
+listen = "0.0.0.0:50051"
+
+[web]
+enabled = true
+listen = "0.0.0.0:8080"
+
+[metrics]
+enabled = true
+listen = "0.0.0.0:9153"
+
+[rate_limit]
+enabled = false
+queries_per_second = 100
+burst = 150

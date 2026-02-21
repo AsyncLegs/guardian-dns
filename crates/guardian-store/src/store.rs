@@ -8,12 +8,16 @@ pub struct GuardianStore {
 }
 
 impl GuardianStore {
-    /// Connect to TiKV cluster via PD endpoints.
+    /// Connect to TiKV cluster via PD endpoints with a 10-second timeout.
     pub async fn connect(pd_endpoints: Vec<String>) -> Result<Self> {
         info!(endpoints = ?pd_endpoints, "connecting to TiKV");
-        let client = RawClient::new(pd_endpoints)
-            .await
-            .context("failed to connect to TiKV")?;
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            RawClient::new(pd_endpoints),
+        )
+        .await
+        .context("TiKV connection timed out (10s)")?
+        .context("failed to connect to TiKV")?;
         info!("connected to TiKV");
         Ok(Self { client })
     }

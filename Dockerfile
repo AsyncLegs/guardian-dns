@@ -1,0 +1,64 @@
+# ── Stage 1: Build ───────────────────────────────────────────
+FROM rust:1.85-bookworm AS builder
+
+# Install protoc (needed by tonic-build)
+RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy manifests first for better layer caching
+COPY Cargo.toml Cargo.lock ./
+COPY crates/guardian-core/Cargo.toml crates/guardian-core/Cargo.toml
+COPY crates/guardian-dns/Cargo.toml crates/guardian-dns/Cargo.toml
+COPY crates/guardian-filter/Cargo.toml crates/guardian-filter/Cargo.toml
+COPY crates/guardian-gravity/Cargo.toml crates/guardian-gravity/Cargo.toml
+COPY crates/guardian-metrics/Cargo.toml crates/guardian-metrics/Cargo.toml
+COPY crates/guardian-store/Cargo.toml crates/guardian-store/Cargo.toml
+COPY crates/guardian-api/Cargo.toml crates/guardian-api/Cargo.toml
+COPY crates/guardian-web/Cargo.toml crates/guardian-web/Cargo.toml
+
+# Create dummy source files to cache dependencies
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
+    && for crate in guardian-core guardian-dns guardian-filter guardian-gravity guardian-metrics guardian-store guardian-api guardian-web; do \
+         mkdir -p crates/$crate/src && echo '' > crates/$crate/src/lib.rs; \
+       done \
+    && mkdir -p crates/guardian-api/src/services && echo '' > crates/guardian-api/src/services/mod.rs
+
+# Proto files needed at build time
+COPY proto/ proto/
+COPY crates/guardian-api/build.rs crates/guardian-api/build.rs
+
+# Build dependencies only (will be cached)
+RUN cargo build --release 2>/dev/null || true
+
+# Copy actual source code
+COPY src/ src/
+COPY crates/ crates/
+
+# Touch source files to invalidate cache for actual build
+RUN find src crates -name '*.rs' -exec touch {} +
+
+# Build the actual binary
+RUN cargo build --release --bin guardian-dns
+
+# ── Stage 2: Runtime ────────────────────────────────────────
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/guardian-dns /usr/local/bin/guardian-dns
+COPY config/ /etc/guardian-dns/config/
+
+WORKDIR /etc/guardian-dns
+
+# DNS (UDP+TCP)
+EXPOSE 5353/udp
+EXPOSE 5353/tcp
+# gRPC API
+EXPOSE 50051
+# Web dashboard
+EXPOSE 8080
+# Prometheus metrics
+EXPOSE 9153
+
+ENTRYPOINT ["guardian-dns"]

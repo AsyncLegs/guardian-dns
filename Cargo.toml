@@ -7,6 +7,7 @@ members = [
     "crates/guardian-metrics",
     "crates/guardian-store",
     "crates/guardian-api",
+    "crates/guardian-web",
 ]
 resolver = "2"
 
@@ -57,6 +58,7 @@ guardian-gravity = { path = "crates/guardian-gravity" }
 guardian-metrics = { path = "crates/guardian-metrics" }
 guardian-store = { path = "crates/guardian-store" }
 guardian-api = { path = "crates/guardian-api" }
+guardian-web = { path = "crates/guardian-web" }
 
 [package]
 name = "guardian-dns-bin"

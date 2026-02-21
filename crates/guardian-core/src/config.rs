@@ -12,6 +12,12 @@ pub struct GuardianConfig {
     pub store: StoreConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
+    #[serde(default)]
+    pub web: WebConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,10 +114,64 @@ impl Default for ApiConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:9153".parse().unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    pub enabled: bool,
+    /// Maximum queries per second per client IP.
+    pub queries_per_second: u32,
+    /// Burst capacity (token bucket size).
+    pub burst: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queries_per_second: 100,
+            burst: 150,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:8080".parse().unwrap(),
+        }
+    }
+}
+
 impl GuardianConfig {
     pub fn load() -> anyhow::Result<Self> {
+        let config_file = std::env::var("GUARDIAN_CONFIG")
+            .unwrap_or_else(|_| "config/default".to_string());
         let cfg = config::Config::builder()
-            .add_source(config::File::with_name("config/default").required(false))
+            .add_source(config::File::with_name(&config_file).required(false))
             .add_source(config::Environment::with_prefix("GUARDIAN").separator("__"))
             .build()?;
 

@@ -60,6 +60,18 @@ pub fn build_block_response(request: &Message, block_mode: &BlockMode) -> Messag
     response
 }
 
+/// Build a REFUSED response for rate-limited queries.
+pub fn build_refused_response(request: &Message) -> Message {
+    let mut response = Message::new();
+    let mut header = Header::response_from_request(request.header());
+    header.set_response_code(ResponseCode::Refused);
+    response.set_header(header);
+    for query in request.queries() {
+        response.add_query(query.clone());
+    }
+    response
+}
+
 /// Build a SERVFAIL response for when upstream resolution fails.
 pub fn build_servfail_response(request: &Message) -> Message {
     let mut response = Message::new();
