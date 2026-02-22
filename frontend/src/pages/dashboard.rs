@@ -3,14 +3,17 @@ use leptos::task::spawn_local;
 use crate::grpc::create_client;
 use crate::proto::Empty;
 use crate::components::metric_card::MetricCard;
+use crate::components::loading::LoadingSpinner;
 
 #[component]
 pub fn DashboardPage() -> impl IntoView {
+    let (loaded, set_loaded) = signal(false);
     let (total, set_total) = signal("-".to_string());
     let (blocked, set_blocked) = signal("-".to_string());
     let (cached, set_cached) = signal("-".to_string());
     let (forwarded, set_forwarded) = signal("-".to_string());
     let (pct, set_pct) = signal("-".to_string());
+    let (avg_latency, set_avg_latency) = signal("-".to_string());
 
     let (version, set_version) = signal(String::new());
     let (uptime, set_uptime) = signal("-".to_string());
@@ -30,6 +33,8 @@ pub fn DashboardPage() -> impl IntoView {
                 set_cached.set(format_num(m.cached_queries));
                 set_forwarded.set(format_num(m.forwarded_queries));
                 set_pct.set(format!("{:.1}%", m.blocked_percentage));
+                set_avg_latency.set(format!("{:.2}ms", m.avg_latency_ms));
+                set_loaded.set(true);
             }
 
             if let Ok(resp) = client.get_status(Empty {}).await {
@@ -47,24 +52,31 @@ pub fn DashboardPage() -> impl IntoView {
     });
 
     view! {
-        <div class="grid">
-            <MetricCard title="Total Queries" value=total color_class="blue" />
-            <MetricCard title="Blocked" value=blocked color_class="red" />
-            <MetricCard title="Cached" value=cached color_class="green" />
-            <MetricCard title="Forwarded" value=forwarded color_class="" />
-            <MetricCard title="Blocked %" value=pct color_class="yellow" />
-        </div>
+        {move || if !loaded.get() {
+            view! { <LoadingSpinner /> }.into_any()
+        } else {
+            view! {
+                <div class="grid">
+                    <MetricCard title="Total Queries" value=total color_class="blue" />
+                    <MetricCard title="Blocked" value=blocked color_class="red" />
+                    <MetricCard title="Cached" value=cached color_class="green" />
+                    <MetricCard title="Forwarded" value=forwarded color_class="" />
+                    <MetricCard title="Blocked %" value=pct color_class="yellow" />
+                    <MetricCard title="Avg Latency" value=avg_latency color_class="blue" />
+                </div>
 
-        <div class="grid" style="grid-template-columns:1fr 1fr">
-            <div class="section">
-                <h2>"Server Info " <span class="refresh-info">{move || version.get()}</span></h2>
-                <div class="info-row"><span class="info-label">"Uptime"</span><span class="info-value">{move || uptime.get()}</span></div>
-                <div class="info-row"><span class="info-label">"Block Mode"</span><span class="info-value">{move || block_mode.get()}</span></div>
-                <div class="info-row"><span class="info-label">"Blocklist Size"</span><span class="info-value">{move || bl_size.get()}</span></div>
-                <div class="info-row"><span class="info-label">"Cache Size"</span><span class="info-value">{move || cache_size.get()}</span></div>
-                <div class="info-row"><span class="info-label">"Upstream"</span><span class="info-value">{move || upstream.get()}</span></div>
-            </div>
-        </div>
+                <div class="grid" style="grid-template-columns:1fr 1fr">
+                    <div class="section">
+                        <h2>"Server Info " <span class="refresh-info">{move || version.get()}</span></h2>
+                        <div class="info-row"><span class="info-label">"Uptime"</span><span class="info-value">{move || uptime.get()}</span></div>
+                        <div class="info-row"><span class="info-label">"Block Mode"</span><span class="info-value">{move || block_mode.get()}</span></div>
+                        <div class="info-row"><span class="info-label">"Blocklist Size"</span><span class="info-value">{move || bl_size.get()}</span></div>
+                        <div class="info-row"><span class="info-label">"Cache Size"</span><span class="info-value">{move || cache_size.get()}</span></div>
+                        <div class="info-row"><span class="info-label">"Upstream"</span><span class="info-value">{move || upstream.get()}</span></div>
+                    </div>
+                </div>
+            }.into_any()
+        }}
     }
 }
 

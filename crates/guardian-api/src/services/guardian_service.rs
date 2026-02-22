@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,6 +35,11 @@ pub type RemoveForwardingRuleFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type ListRegexFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type AddRegexFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub type RemoveRegexFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Callback types for client name resolution.
+pub type ListClientNamesFn = Arc<dyn Fn() -> Vec<(IpAddr, String)> + Send + Sync>;
+pub type AddClientNameFn = Arc<dyn Fn(IpAddr, String) + Send + Sync>;
+pub type RemoveClientNameFn = Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>;
 
 /// Info struct for local DNS record (decoupled from guardian-dns types).
 pub struct LocalRecordInfo {
@@ -75,6 +81,9 @@ pub struct ServiceState {
     pub list_allow_regex: ListRegexFn,
     pub add_allow_regex: AddRegexFn,
     pub remove_allow_regex: RemoveRegexFn,
+    pub list_client_names: ListClientNamesFn,
+    pub add_client_name: AddClientNameFn,
+    pub remove_client_name: RemoveClientNameFn,
 }
 
 pub struct GuardianServiceImpl {
@@ -111,6 +120,7 @@ impl GuardianService for GuardianServiceImpl {
             cached_queries: snap.cached_queries,
             forwarded_queries: snap.forwarded_queries,
             blocked_percentage: snap.blocked_percentage(),
+            avg_latency_ms: snap.avg_latency_ms(),
         };
         Ok(Response::new(resp))
     }
@@ -346,6 +356,7 @@ impl GuardianService for GuardianServiceImpl {
                 query_type: e.query_type,
                 client_addr: e.client_addr,
                 action: e.action,
+                client_name: e.client_name.unwrap_or_default(),
             })
             .collect();
         Ok(Response::new(QueryLogResponse {
@@ -613,7 +624,7 @@ impl GuardianService for GuardianServiceImpl {
             top_clients: analytics
                 .top_clients
                 .into_iter()
-                .map(|c| crate::proto::ClientCount { client: c.client, count: c.count })
+                .map(|c| crate::proto::ClientCount { client: c.client, count: c.count, name: String::new() })
                 .collect(),
             queries_over_time: analytics
                 .queries_over_time
@@ -628,6 +639,48 @@ impl GuardianService for GuardianServiceImpl {
             total_blocked: analytics.total_blocked,
         };
         Ok(Response::new(resp))
+    }
+
+    // --- Client Names ---
+
+    async fn list_client_names(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<ClientNameListResponse>, Status> {
+        let entries: Vec<ClientNameEntry> = (self.state.list_client_names)()
+            .into_iter()
+            .map(|(ip, name)| ClientNameEntry {
+                ip: ip.to_string(),
+                name,
+            })
+            .collect();
+        Ok(Response::new(ClientNameListResponse { entries }))
+    }
+
+    async fn add_client_name(
+        &self,
+        req: Request<ClientNameRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        let ip: IpAddr = r.ip.parse()
+            .map_err(|_| Status::invalid_argument(format!("invalid IP: {}", r.ip)))?;
+        (self.state.add_client_name)(ip, r.name.clone());
+        info!(ip = %r.ip, name = %r.name, "added client name mapping");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_client_name(
+        &self,
+        req: Request<RemoveClientNameRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        let ip: IpAddr = r.ip.parse()
+            .map_err(|_| Status::invalid_argument(format!("invalid IP: {}", r.ip)))?;
+        if !(self.state.remove_client_name)(&ip) {
+            return Err(Status::not_found(format!("no name mapping for: {}", r.ip)));
+        }
+        info!(ip = %r.ip, "removed client name mapping");
+        Ok(Response::new(Empty {}))
     }
 }
 

@@ -28,6 +28,8 @@ pub struct GuardianConfig {
     pub conditional_forwarding: Vec<ConditionalForwardRule>,
     #[serde(default)]
     pub cname_cloaking: CnameCloakingConfig,
+    #[serde(default)]
+    pub client_names: ClientNamesConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +267,31 @@ impl Default for CnameCloakingConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// Client name resolution settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ClientNamesConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub static_mappings: Vec<ClientMapping>,
+}
+
+impl Default for ClientNamesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            static_mappings: Vec::new(),
+        }
+    }
+}
+
+/// Static client IP → name mapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientMapping {
+    pub ip: String,
+    pub name: String,
 }
 
 impl GuardianConfig {

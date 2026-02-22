@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::cache::ResponseCache;
+use crate::client_names::ClientNameResolver;
 use crate::conditional::ConditionalForwarder;
 use crate::handler::QueryHandler;
 use crate::local_dns::LocalRecordStore;
@@ -36,6 +37,7 @@ pub struct DnsServer {
     rate_limiter: Option<Arc<RateLimiter>>,
     local_records: Arc<LocalRecordStore>,
     conditional: Arc<ConditionalForwarder>,
+    client_names: Option<Arc<ClientNameResolver>>,
     started_at: Instant,
 }
 
@@ -92,6 +94,20 @@ impl DnsServer {
             info!(count = config.conditional_forwarding.len(), "loaded conditional forwarding rules");
         }
 
+        // Client name resolver
+        let client_names = if config.client_names.enabled {
+            let resolver = Arc::new(ClientNameResolver::new());
+            for mapping in &config.client_names.static_mappings {
+                if let Ok(ip) = mapping.ip.parse() {
+                    resolver.add_static(ip, mapping.name.clone());
+                }
+            }
+            info!("client name resolution enabled");
+            Some(resolver)
+        } else {
+            None
+        };
+
         let mut handler = QueryHandler::new(
             filter,
             Arc::clone(&resolver),
@@ -103,6 +119,10 @@ impl DnsServer {
             Arc::clone(&conditional),
             config.cname_cloaking.enabled,
         );
+
+        if let Some(ref cn) = client_names {
+            handler = handler.with_client_names(Arc::clone(cn));
+        }
 
         // Set up rate limiter if enabled
         let rate_limiter = if config.rate_limit.enabled {
@@ -139,6 +159,7 @@ impl DnsServer {
             rate_limiter,
             local_records,
             conditional,
+            client_names,
             started_at: Instant::now(),
         })
     }
@@ -347,6 +368,26 @@ impl DnsServer {
                 let ar = Arc::clone(&self.allow_regex);
                 Arc::new(move |pattern: &str| ar.remove(pattern))
             },
+            list_client_names: {
+                let cn = self.client_names.clone();
+                Arc::new(move || {
+                    cn.as_ref().map_or_else(Vec::new, |r| r.list_static())
+                })
+            },
+            add_client_name: {
+                let cn = self.client_names.clone();
+                Arc::new(move |ip, name| {
+                    if let Some(ref r) = cn {
+                        r.add_static(ip, name);
+                    }
+                })
+            },
+            remove_client_name: {
+                let cn = self.client_names.clone();
+                Arc::new(move |ip| {
+                    cn.as_ref().map_or(false, |r| r.remove_static(ip))
+                })
+            },
         });
 
         // Cache eviction + rate limiter cleanup + query log retention background task
@@ -451,11 +492,16 @@ impl DnsServer {
             let metrics_addr = self.config.metrics.listen;
             let blocklist_for_metrics = Arc::clone(&self.blocklist);
             let cache_for_metrics = Arc::clone(&self.cache);
+            let resolver_for_metrics = Arc::clone(&self.resolver);
             let metrics_state = Arc::new(MetricsState {
                 counters: Arc::clone(&self.counters),
                 blocklist_len: Arc::new(move || blocklist_for_metrics.len()),
                 cache_len: Arc::new(move || cache_for_metrics.len()),
                 started_at: self.started_at,
+                upstream_stats: Arc::new(move || {
+                    let resolver = resolver_for_metrics.load();
+                    resolver.get_stats()
+                }),
             });
             tokio::spawn(async move {
                 if let Err(e) = guardian_metrics::run_metrics_server(metrics_addr, metrics_state).await {

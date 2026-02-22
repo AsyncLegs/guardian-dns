@@ -53,6 +53,11 @@ service GuardianService {
 
   // Analytics
   rpc GetAnalytics(Empty) returns (AnalyticsResponse);
+
+  // Client name management
+  rpc ListClientNames(Empty) returns (ClientNameListResponse);
+  rpc AddClientName(ClientNameRequest) returns (Empty);
+  rpc RemoveClientName(RemoveClientNameRequest) returns (Empty);
 }
 
 message Empty {}
@@ -74,6 +79,7 @@ message MetricsResponse {
   uint64 cached_queries = 3;
   uint64 forwarded_queries = 4;
   double blocked_percentage = 5;
+  double avg_latency_ms = 6;
 }
 
 // --- Blocklist sources ---
@@ -147,6 +153,7 @@ message QueryLogEntry {
   string query_type = 3;
   string client_addr = 4;
   string action = 5;
+  string client_name = 6;
 }
 
 message QueryLogResponse {
@@ -232,10 +239,31 @@ message DomainCount {
 message ClientCount {
   string client = 1;
   uint64 count = 2;
+  string name = 3;
 }
 
 message TimeBucket {
   uint64 timestamp = 1;
   uint64 total = 2;
   uint64 blocked = 3;
+}
+
+// --- Client Names ---
+
+message ClientNameEntry {
+  string ip = 1;
+  string name = 2;
+}
+
+message ClientNameListResponse {
+  repeated ClientNameEntry entries = 1;
+}
+
+message ClientNameRequest {
+  string ip = 1;
+  string name = 2;
+}
+
+message RemoveClientNameRequest {
+  string ip = 1;
 }

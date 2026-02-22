@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use crate::grpc::create_client;
 use crate::proto::{Empty, SetBlockModeRequest, SetUpstreamRequest};
+use crate::components::toast::{show_toast, ToastKind};
 
 #[component]
 pub fn ConfigPage() -> impl IntoView {
@@ -10,7 +11,6 @@ pub fn ConfigPage() -> impl IntoView {
     let (listen_udp, set_ludp) = signal(String::new());
     let (listen_tcp, set_ltcp) = signal(String::new());
     let (refresh_secs, set_refresh) = signal(0u64);
-    let (msg, set_msg) = signal(String::new());
 
     let (new_mode, set_new_mode) = signal("null".to_string());
     let (new_upstream, set_new_upstream) = signal(String::new());
@@ -37,8 +37,8 @@ pub fn ConfigPage() -> impl IntoView {
         spawn_local(async move {
             let mut client = create_client();
             match client.set_block_mode(SetBlockModeRequest { mode: mode.clone() }).await {
-                Ok(_) => set_msg.set(format!("Block mode set to: {}", mode)),
-                Err(e) => set_msg.set(format!("Error: {}", e.message())),
+                Ok(_) => show_toast(format!("Block mode set to: {}", mode), ToastKind::Success),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
             }
         });
     };
@@ -49,8 +49,8 @@ pub fn ConfigPage() -> impl IntoView {
         spawn_local(async move {
             let mut client = create_client();
             match client.set_upstream(SetUpstreamRequest { servers }).await {
-                Ok(_) => set_msg.set("Upstream servers updated".to_string()),
-                Err(e) => set_msg.set(format!("Error: {}", e.message())),
+                Ok(_) => show_toast("Upstream servers updated".to_string(), ToastKind::Success),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
             }
         });
     };
@@ -87,7 +87,5 @@ pub fn ConfigPage() -> impl IntoView {
                 <button class="btn" on:click=apply_upstream>"Apply"</button>
             </div>
         </div>
-
-        <div class="refresh-info" style="margin-top:1rem">{move || msg.get()}</div>
     }
 }

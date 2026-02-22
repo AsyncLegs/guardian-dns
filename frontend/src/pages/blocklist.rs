@@ -3,6 +3,7 @@ use leptos::task::spawn_local;
 use crate::grpc::create_client;
 use crate::proto::{Empty, AddSourceRequest, RemoveSourceRequest};
 use crate::components::record_table::{RecordTable, TableRow};
+use crate::components::toast::{show_toast, ToastKind};
 
 #[component]
 pub fn BlocklistPage() -> impl IntoView {
@@ -10,7 +11,6 @@ pub fn BlocklistPage() -> impl IntoView {
     let (name, set_name) = signal(String::new());
     let (url, set_url) = signal(String::new());
     let (fmt, set_fmt) = signal("auto".to_string());
-    let (update_msg, set_msg) = signal(String::new());
 
     spawn_local(async move {
         loop {
@@ -32,7 +32,10 @@ pub fn BlocklistPage() -> impl IntoView {
         if n.is_empty() || u.is_empty() { return; }
         spawn_local(async move {
             let mut client = create_client();
-            let _ = client.add_source(AddSourceRequest { name: n, url: u, format: f }).await;
+            match client.add_source(AddSourceRequest { name: n.clone(), url: u, format: f }).await {
+                Ok(_) => show_toast(format!("Added source: {n}"), ToastKind::Success),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
+            }
         });
         set_name.set(String::new());
         set_url.set(String::new());
@@ -41,20 +44,23 @@ pub fn BlocklistPage() -> impl IntoView {
     let on_remove = Callback::new(move |name: String| {
         spawn_local(async move {
             let mut client = create_client();
-            let _ = client.remove_source(RemoveSourceRequest { name }).await;
+            match client.remove_source(RemoveSourceRequest { name: name.clone() }).await {
+                Ok(_) => show_toast(format!("Removed source: {name}"), ToastKind::Success),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
+            }
         });
     });
 
     let handle_update = move |_| {
-        set_msg.set("Updating...".to_string());
+        show_toast("Updating blocklist...".to_string(), ToastKind::Info);
         spawn_local(async move {
             let mut client = create_client();
             match client.force_update(Empty {}).await {
                 Ok(resp) => {
                     let r = resp.into_inner();
-                    set_msg.set(format!("Updated: {} sources, {} domains", r.sources_fetched, r.total_domains));
+                    show_toast(format!("Updated: {} sources, {} domains", r.sources_fetched, r.total_domains), ToastKind::Success);
                 }
-                Err(e) => set_msg.set(format!("Error: {}", e.message())),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
             }
         });
     };
@@ -88,7 +94,6 @@ pub fn BlocklistPage() -> impl IntoView {
         <div class="section">
             <h2>"Force Update"</h2>
             <button class="btn" on:click=handle_update>"Trigger Blocklist Update"</button>
-            <span class="refresh-info" style="margin-left:1rem">{move || update_msg.get()}</span>
         </div>
     }
 }

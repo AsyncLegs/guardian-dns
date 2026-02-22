@@ -75,3 +75,68 @@ pub fn extract_ttl(message: &Message) -> Option<Duration> {
         .min()
         .map(|ttl| Duration::from_secs(ttl as u64))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_key(domain: &str) -> CacheKey {
+        CacheKey {
+            domain: domain.to_string(),
+            query_type: 1, // A record
+        }
+    }
+
+    #[test]
+    fn test_insert_and_get() {
+        let cache = ResponseCache::new(Duration::from_secs(60));
+        let key = make_key("example.com");
+        let data = vec![1, 2, 3, 4];
+        cache.insert(key.clone(), &data, None);
+
+        let result = cache.get(&key);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), data);
+    }
+
+    #[test]
+    fn test_expired_entry() {
+        let cache = ResponseCache::new(Duration::from_millis(1));
+        let key = make_key("example.com");
+        cache.insert(key.clone(), &[1, 2, 3], Some(Duration::from_millis(1)));
+
+        // Sleep briefly to let entry expire
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn test_evict_expired() {
+        let cache = ResponseCache::new(Duration::from_millis(1));
+        cache.insert(make_key("a.com"), &[1], Some(Duration::from_millis(1)));
+        cache.insert(make_key("b.com"), &[2], Some(Duration::from_secs(3600)));
+
+        std::thread::sleep(Duration::from_millis(10));
+        cache.evict_expired();
+
+        // Only the non-expired entry remains
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&make_key("b.com")).is_some());
+    }
+
+    #[test]
+    fn test_len() {
+        let cache = ResponseCache::new(Duration::from_secs(60));
+        assert_eq!(cache.len(), 0);
+
+        cache.insert(make_key("a.com"), &[1], None);
+        assert_eq!(cache.len(), 1);
+
+        cache.insert(make_key("b.com"), &[2], None);
+        assert_eq!(cache.len(), 2);
+
+        cache.flush();
+        assert_eq!(cache.len(), 0);
+    }
+}

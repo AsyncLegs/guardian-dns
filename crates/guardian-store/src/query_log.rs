@@ -13,6 +13,8 @@ pub struct QueryLogEntry {
     pub client_addr: String,
     pub action: String, // "allowed", "blocked", "cached"
     pub upstream: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
 }
 
 impl GuardianStore {

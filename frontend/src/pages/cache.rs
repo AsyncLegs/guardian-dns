@@ -2,11 +2,11 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use crate::grpc::create_client;
 use crate::proto::Empty;
+use crate::components::toast::{show_toast, ToastKind};
 
 #[component]
 pub fn CachePage() -> impl IntoView {
     let (entries, set_entries) = signal(0u64);
-    let (msg, set_msg) = signal(String::new());
 
     spawn_local(async move {
         loop {
@@ -22,8 +22,8 @@ pub fn CachePage() -> impl IntoView {
         spawn_local(async move {
             let mut client = create_client();
             match client.flush_cache(Empty {}).await {
-                Ok(_) => set_msg.set("Cache flushed".to_string()),
-                Err(e) => set_msg.set(format!("Error: {}", e.message())),
+                Ok(_) => show_toast("Cache flushed".to_string(), ToastKind::Success),
+                Err(e) => show_toast(format!("Error: {}", e.message()), ToastKind::Error),
             }
         });
     };
@@ -37,7 +37,6 @@ pub fn CachePage() -> impl IntoView {
             </div>
             <div style="margin-top:1rem">
                 <button class="btn btn-danger" on:click=flush>"Flush Cache"</button>
-                <span class="refresh-info" style="margin-left:1rem">{move || msg.get()}</span>
             </div>
         </div>
     }

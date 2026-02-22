@@ -143,6 +143,7 @@ impl FilterEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regex_set::RegexSet;
     use std::net::IpAddr;
     use std::time::Instant;
 
@@ -241,5 +242,94 @@ mod tests {
 
         denylist.remove("evil.com");
         assert_eq!(engine.decide(&make_ctx("evil.com")), FilterDecision::Allow);
+    }
+
+    #[test]
+    fn test_subdomain_blocked() {
+        let (blocklist, _, _, engine) = make_engine();
+        let mut set = AHashSet::new();
+        set.insert("ads.example.com".to_string());
+        blocklist.swap(set);
+
+        // Subdomain of blocked domain should also be blocked
+        assert_eq!(
+            engine.decide(&make_ctx("sub.ads.example.com")),
+            FilterDecision::Block {
+                reason: "domain sub.ads.example.com is on blocklist".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_deny_regex_blocks() {
+        let allow_regex = Arc::new(RegexSet::new());
+        let deny_regex = Arc::new(RegexSet::new());
+        deny_regex.add(".*tracking.*").unwrap();
+        let engine = FilterEngine::new(
+            Arc::new(BlocklistStore::new()),
+            Arc::new(DomainSet::new()),
+            Arc::new(DomainSet::new()),
+        )
+        .with_regex(allow_regex, deny_regex);
+
+        assert_eq!(
+            engine.decide(&make_ctx("tracking.example.com")),
+            FilterDecision::Block {
+                reason: "domain tracking.example.com matches deny regex".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_allow_regex_overrides_blocklist() {
+        let blocklist = Arc::new(BlocklistStore::new());
+        let mut set = AHashSet::new();
+        set.insert("ads.example.com".to_string());
+        blocklist.swap(set);
+
+        let allow_regex = Arc::new(RegexSet::new());
+        allow_regex.add("ads\\.example\\.com").unwrap();
+        let deny_regex = Arc::new(RegexSet::new());
+
+        let engine = FilterEngine::new(
+            blocklist,
+            Arc::new(DomainSet::new()),
+            Arc::new(DomainSet::new()),
+        )
+        .with_regex(allow_regex, deny_regex);
+
+        // Allow regex should override blocklist
+        assert_eq!(
+            engine.decide(&make_ctx("ads.example.com")),
+            FilterDecision::Allowlisted
+        );
+    }
+
+    #[test]
+    fn test_allow_regex_overrides_deny_regex() {
+        let allow_regex = Arc::new(RegexSet::new());
+        allow_regex.add("safe\\..*").unwrap();
+        let deny_regex = Arc::new(RegexSet::new());
+        deny_regex.add(".*\\.example\\.com").unwrap();
+
+        let engine = FilterEngine::new(
+            Arc::new(BlocklistStore::new()),
+            Arc::new(DomainSet::new()),
+            Arc::new(DomainSet::new()),
+        )
+        .with_regex(allow_regex, deny_regex);
+
+        // Allow regex has priority over deny regex
+        assert_eq!(
+            engine.decide(&make_ctx("safe.example.com")),
+            FilterDecision::Allowlisted
+        );
+        // But deny regex still works for non-matching
+        assert_eq!(
+            engine.decide(&make_ctx("bad.example.com")),
+            FilterDecision::Block {
+                reason: "domain bad.example.com matches deny regex".to_string()
+            }
+        );
     }
 }

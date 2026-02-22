@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 use crate::cache::{self, CacheKey, ResponseCache};
+use crate::client_names::ClientNameResolver;
 use crate::conditional::ConditionalForwarder;
 use crate::local_dns::LocalRecordStore;
 use crate::rate_limit::RateLimiter;
@@ -41,6 +42,7 @@ pub struct QueryHandler {
     local_records: Arc<LocalRecordStore>,
     conditional: Arc<ConditionalForwarder>,
     cname_cloaking: bool,
+    client_names: Option<Arc<ClientNameResolver>>,
 }
 
 impl QueryHandler {
@@ -66,6 +68,7 @@ impl QueryHandler {
             local_records,
             conditional,
             cname_cloaking,
+            client_names: None,
         }
     }
 
@@ -74,8 +77,14 @@ impl QueryHandler {
         self
     }
 
+    pub fn with_client_names(mut self, resolver: Arc<ClientNameResolver>) -> Self {
+        self.client_names = Some(resolver);
+        self
+    }
+
     /// Handle a raw DNS query and return the raw response bytes.
     pub async fn handle_query(&self, query_bytes: &[u8], client_addr: SocketAddr) -> Vec<u8> {
+        let start = Instant::now();
         self.counters.inc_total();
 
         // Parse the DNS message
@@ -92,6 +101,7 @@ impl QueryHandler {
             if !limiter.check(client_addr.ip()) {
                 self.counters.inc_rate_limited();
                 debug!(client = %client_addr, "rate limited");
+                self.counters.observe_latency(start.elapsed().as_micros() as u64);
                 return build_refused_response(&request)
                     .to_bytes()
                     .unwrap_or_default();
@@ -102,6 +112,7 @@ impl QueryHandler {
             Some(q) => q,
             None => {
                 warn!("DNS query with no questions");
+                self.counters.observe_latency(start.elapsed().as_micros() as u64);
                 return build_servfail_response(&request)
                     .to_bytes()
                     .unwrap_or_default();
@@ -112,15 +123,22 @@ impl QueryHandler {
         let query_type_raw = query.query_type();
         let query_type = map_query_type(query_type_raw);
 
+        // Track query type distribution
+        self.counters.inc_query_type(&format!("{:?}", query_type));
+
         let cache_key = CacheKey {
             domain: domain.clone(),
             query_type: query_type_raw.into(),
         };
 
+        // Resolve client name (non-blocking best-effort)
+        let client_name = self.resolve_client_name(client_addr);
+
         // 1. Check local DNS records first
         if let Some(local_response) = self.local_records.lookup(&request) {
             debug!(domain = %domain, "answered from local DNS records");
-            self.log_query(&domain, &query_type, &client_addr, "local", None);
+            self.log_query(&domain, &query_type, &client_addr, "local", None, client_name.as_deref());
+            self.counters.observe_latency(start.elapsed().as_micros() as u64);
             return local_response.to_bytes().unwrap_or_default();
         }
 
@@ -128,7 +146,8 @@ impl QueryHandler {
         if let Some(cached) = self.cache.get(&cache_key) {
             self.counters.inc_cached();
             debug!(domain = %domain, "cache hit");
-            self.log_query(&domain, &query_type, &client_addr, "cached", None);
+            self.log_query(&domain, &query_type, &client_addr, "cached", None, client_name.as_deref());
+            self.counters.observe_latency(start.elapsed().as_micros() as u64);
             return update_response_id(&cached, request.id());
         }
 
@@ -145,9 +164,10 @@ impl QueryHandler {
             FilterDecision::Block { ref reason } => {
                 self.counters.inc_blocked();
                 info!(domain = %domain, client = %client_addr, reason = %reason, "blocked");
-                self.log_query(&domain, &query_type, &client_addr, "blocked", None);
+                self.log_query(&domain, &query_type, &client_addr, "blocked", None, client_name.as_deref());
                 let mode = self.block_mode.load();
                 let response = build_block_response(&request, &mode);
+                self.counters.observe_latency(start.elapsed().as_micros() as u64);
                 return response.to_bytes().unwrap_or_default();
             }
             FilterDecision::Allowlisted => {
@@ -168,7 +188,7 @@ impl QueryHandler {
             resolver.resolve(query_bytes).await
         };
 
-        match resolve_result {
+        let result = match resolve_result {
             Ok(response_bytes) => {
                 // 5. CNAME cloaking detection
                 if self.cname_cloaking {
@@ -179,9 +199,10 @@ impl QueryHandler {
                             cname_target = %cloaked_domain,
                             "CNAME cloaking detected, blocking"
                         );
-                        self.log_query(&domain, &query_type, &client_addr, "blocked_cname", None);
+                        self.log_query(&domain, &query_type, &client_addr, "blocked_cname", None, client_name.as_deref());
                         let mode = self.block_mode.load();
                         let response = build_block_response(&request, &mode);
+                        self.counters.observe_latency(start.elapsed().as_micros() as u64);
                         return response.to_bytes().unwrap_or_default();
                     }
                 }
@@ -196,17 +217,20 @@ impl QueryHandler {
                 } else {
                     "allowed"
                 };
-                self.log_query(&domain, &query_type, &client_addr, action, None);
+                self.log_query(&domain, &query_type, &client_addr, action, None, client_name.as_deref());
                 response_bytes
             }
             Err(e) => {
                 warn!(domain = %domain, error = %e, "upstream resolution failed");
-                self.log_query(&domain, &query_type, &client_addr, "error", None);
+                self.log_query(&domain, &query_type, &client_addr, "error", None, client_name.as_deref());
                 build_servfail_response(&request)
                     .to_bytes()
                     .unwrap_or_default()
             }
-        }
+        };
+
+        self.counters.observe_latency(start.elapsed().as_micros() as u64);
+        result
     }
 
     /// Check if any CNAME targets in the response are in the blocklist.
@@ -232,6 +256,12 @@ impl QueryHandler {
         None
     }
 
+    fn resolve_client_name(&self, client_addr: SocketAddr) -> Option<String> {
+        self.client_names
+            .as_ref()
+            .map(|resolver| resolver.resolve_sync(client_addr.ip()))
+    }
+
     /// Log a DNS query to TiKV asynchronously (fire-and-forget).
     fn log_query(
         &self,
@@ -240,6 +270,7 @@ impl QueryHandler {
         client_addr: &SocketAddr,
         action: &str,
         upstream: Option<&str>,
+        client_name: Option<&str>,
     ) {
         if let Some(ref store) = self.store {
             let entry = QueryLogEntry {
@@ -252,6 +283,7 @@ impl QueryHandler {
                 client_addr: client_addr.to_string(),
                 action: action.to_string(),
                 upstream: upstream.map(|s| s.to_string()),
+                client_name: client_name.map(|s| s.to_string()),
             };
             let store = Arc::clone(store);
             tokio::spawn(async move {

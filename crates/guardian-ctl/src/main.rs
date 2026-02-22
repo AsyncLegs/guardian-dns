@@ -59,6 +59,27 @@ enum Commands {
     /// Manage allow regex patterns
     #[command(subcommand)]
     AllowRegex(PatternCmd),
+    /// Manage client name mappings
+    #[command(subcommand)]
+    ClientNames(ClientNamesCmd),
+}
+
+#[derive(Subcommand)]
+enum ClientNamesCmd {
+    /// List static client name mappings
+    List,
+    /// Add a client name mapping
+    Add {
+        /// IP address
+        ip: String,
+        /// Human-readable name
+        name: String,
+    },
+    /// Remove a client name mapping
+    Remove {
+        /// IP address
+        ip: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -222,6 +243,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Forward(cmd) => cmd_forward(&mut client, cmd, json).await?,
         Commands::DenyRegex(cmd) => cmd_regex(&mut client, cmd, json, RegexKind::Deny).await?,
         Commands::AllowRegex(cmd) => cmd_regex(&mut client, cmd, json, RegexKind::Allow).await?,
+        Commands::ClientNames(cmd) => cmd_client_names(&mut client, cmd, json).await?,
     }
 
     Ok(())
@@ -262,6 +284,7 @@ async fn cmd_metrics(client: &mut Client, json: bool) -> Result<(), Box<dyn std:
             "cached_queries": resp.cached_queries,
             "forwarded_queries": resp.forwarded_queries,
             "blocked_percentage": resp.blocked_percentage,
+            "avg_latency_ms": resp.avg_latency_ms,
         }));
     } else {
         println!("Query Metrics");
@@ -270,6 +293,7 @@ async fn cmd_metrics(client: &mut Client, json: bool) -> Result<(), Box<dyn std:
         print_kv("Blocked:", &format!("{} ({:.1}%)", resp.blocked_queries, resp.blocked_percentage));
         print_kv("Cached:", &resp.cached_queries.to_string());
         print_kv("Forwarded:", &resp.forwarded_queries.to_string());
+        print_kv("Avg Latency:", &format!("{:.2}ms", resp.avg_latency_ms));
     }
     Ok(())
 }
@@ -653,6 +677,45 @@ async fn cmd_regex(
                 println!("{}", serde_json::json!({"removed": pattern, "list": label}));
             } else {
                 println!("Removed pattern from {}: {}", label, pattern);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_client_names(client: &mut Client, cmd: ClientNamesCmd, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    match cmd {
+        ClientNamesCmd::List => {
+            let resp = client.list_client_names(Empty {}).await?.into_inner();
+            if json {
+                let entries: Vec<_> = resp.entries.iter().map(|e| {
+                    serde_json::json!({"ip": e.ip, "name": e.name})
+                }).collect();
+                println!("{}", serde_json::json!(entries));
+            } else if resp.entries.is_empty() {
+                println!("No client name mappings.");
+            } else {
+                println!("{:<20} {}", "IP", "NAME");
+                println!("{}", "─".repeat(50));
+                for e in &resp.entries {
+                    println!("{:<20} {}", e.ip, e.name);
+                }
+            }
+        }
+        ClientNamesCmd::Add { ip, name } => {
+            client.add_client_name(ClientNameRequest { ip: ip.clone(), name: name.clone() }).await?;
+            if json {
+                println!("{}", serde_json::json!({"added": {"ip": ip, "name": name}}));
+            } else {
+                println!("Added client name: {} -> {}", ip, name);
+            }
+        }
+        ClientNamesCmd::Remove { ip } => {
+            client.remove_client_name(RemoveClientNameRequest { ip: ip.clone() }).await?;
+            if json {
+                println!("{}", serde_json::json!({"removed": ip}));
+            } else {
+                println!("Removed client name mapping: {}", ip);
             }
         }
     }

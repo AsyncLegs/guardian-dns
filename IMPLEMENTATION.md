@@ -194,6 +194,50 @@ Docker: двостадійна збірка — спочатку frontend (trunk
 
 ---
 
+## Фаза 5 — DHCP Hostname Resolution, Dashboard UI Polish, Integration Tests, Prometheus Metrics Enrichment
+
+### Prometheus Metrics Enrichment
+
+**Query Latency Histogram**: `DnsCounters` розширений 9-bucket гістограмою (100μs → 500ms → +Inf). `observe_latency()` викликається після кожного `handle_query()`. Prometheus endpoint виводить стандартний `guardian_dns_query_duration_seconds` histogram.
+
+**Per-Upstream Metrics**: `UpstreamResolver` тепер трекає `queries`, `errors`, `latency_sum`, `latency_count` для кожного сервера через `DashMap<String, AtomicUpstreamStats>`. Дані доступні через `get_stats()` та виводяться в Prometheus як `guardian_dns_upstream_queries_total{server="..."}`.
+
+**Query Type Distribution**: `DnsCounters.query_types` — `DashMap<String, AtomicU64>`. Handler викликає `inc_query_type()` після парсингу. Prometheus: `guardian_dns_queries_by_type{type="A"}`.
+
+**Avg Latency в gRPC**: `MetricsResponse.avg_latency_ms` обчислюється з `latency_sum / latency_count`. Dashboard показує нову MetricCard "Avg Latency".
+
+### Client Name Resolution
+
+**ClientNameResolver** (`client_names.rs`): Трирівнева система — static mappings (ArcSwap) → PTR cache (DashMap, 1 год TTL) → fallback IP string. `resolve_sync()` — неблокуючий для hot path.
+
+**gRPC API**: 3 нових RPC — `ListClientNames`, `AddClientName`, `RemoveClientName`. `QueryLogEntry` отримав `client_name` field (field 6). `ClientCount` отримав `name` field (field 3).
+
+**CLI**: `guardian-ctl client-names list|add|remove` subcommand.
+
+**Frontend**: Query Log показує client_name поруч з IP (якщо доступний). Analytics Top Clients відображає ім'я.
+
+### Dashboard UI Polish
+
+**CSS Variables + Theming**: Всі hardcoded кольори замінені на `var(--...)`. Дві теми: `theme-dark` (default) та `theme-light`. ThemeToggle зберігає вибір в localStorage.
+
+**Toast Notifications**: Глобальний `ToastSignal` через `provide_context`. `show_toast(msg, kind)` — auto-dismiss через 3 сек. Замінив `set_msg` у blocklist, config, cache.
+
+**Active Navigation**: `<a>` замінені на `<A>` (Leptos Router) — автоматичний `aria-current="page"` для active route.
+
+**Responsive Layout**: Media query `@media (max-width: 768px)` — stacked header, single-column grid, зменшений font-size таблиць.
+
+**Loading States**: `LoadingSpinner` component з pulse-анімацією. Показується поки перший fetch не повернувся на Dashboard, Query Log, Analytics.
+
+### Integration Tests
+
+**Cache tests** (4): insert_and_get, expired_entry, evict_expired, len.
+
+**Filter engine tests** (4 нових): subdomain_blocked, deny_regex_blocks, allow_regex_overrides_blocklist, allow_regex_overrides_deny_regex.
+
+**Загальна кількість тестів**: 59 (19 dns + 18 filter + 20 gravity + 2 metrics).
+
+---
+
 ## Відомі обмеження / gotchas
 
 1. **TiKV scan limit**: Максимум 10240 записів за один scan. Використання `u32::MAX` призводить до тихих помилок.
