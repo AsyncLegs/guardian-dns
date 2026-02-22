@@ -42,6 +42,7 @@ pub type AddClientNameFn = Arc<dyn Fn(IpAddr, String) + Send + Sync>;
 pub type RemoveClientNameFn = Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>;
 
 /// Info struct for local DNS record (decoupled from guardian-dns types).
+#[derive(Clone)]
 pub struct LocalRecordInfo {
     pub domain: String,
     pub record_type: String,
@@ -50,6 +51,7 @@ pub struct LocalRecordInfo {
 }
 
 /// Info struct for forwarding rules.
+#[derive(Clone)]
 pub struct ForwardingRuleInfo {
     pub domain: String,
     pub servers: Vec<String>,

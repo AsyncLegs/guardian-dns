@@ -321,3 +321,312 @@ fn update_response_id(response: &[u8], new_id: u16) -> Vec<u8> {
     resp[1] = id_bytes[1];
     resp
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ahash::AHashSet;
+    use guardian_filter::{BlocklistStore, DomainSet, FilterEngine, RegexSet};
+    use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::serialize::binary::BinEncodable;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    fn build_query(domain: &str, qtype: RecordType) -> Vec<u8> {
+        let mut msg = Message::new();
+        msg.set_id(0x1234);
+        msg.set_message_type(MessageType::Query);
+        msg.set_op_code(OpCode::Query);
+        msg.set_recursion_desired(true);
+        let name = Name::from_ascii(domain).unwrap();
+        let query = Query::query(name, qtype);
+        msg.add_query(query);
+        msg.to_bytes().unwrap()
+    }
+
+    fn build_upstream_response(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
+        let mut msg = Message::new();
+        let mut header = Header::new();
+        header.set_id(id);
+        header.set_message_type(MessageType::Response);
+        header.set_response_code(ResponseCode::NoError);
+        msg.set_header(header);
+        let name = Name::from_ascii(domain).unwrap();
+        let query = Query::query(name.clone(), qtype);
+        msg.add_query(query);
+        if qtype == RecordType::A {
+            let record = Record::from_rdata(name, 300, RData::A(A(Ipv4Addr::new(1, 2, 3, 4))));
+            msg.add_answer(record);
+        }
+        msg.to_bytes().unwrap()
+    }
+
+    struct TestEnv {
+        handler: QueryHandler,
+        blocklist: Arc<BlocklistStore>,
+        allowlist: Arc<DomainSet>,
+        denylist: Arc<DomainSet>,
+        cache: Arc<ResponseCache>,
+        _deny_regex: Arc<RegexSet>,
+    }
+
+    /// Start a mock UDP "upstream" server that returns a canned response.
+    async fn start_mock_upstream(response_bytes: Vec<u8>) -> SocketAddr {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match socket.recv_from(&mut buf).await {
+                    Ok((len, peer)) => {
+                        // Copy transaction ID from query to response
+                        let mut resp = response_bytes.clone();
+                        if len >= 2 && resp.len() >= 2 {
+                            resp[0] = buf[0];
+                            resp[1] = buf[1];
+                        }
+                        let _ = socket.send_to(&resp, peer).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        addr
+    }
+
+    async fn setup_with_upstream(upstream_addr: SocketAddr) -> TestEnv {
+        let blocklist = Arc::new(BlocklistStore::new());
+        let allowlist = Arc::new(DomainSet::new());
+        let denylist = Arc::new(DomainSet::new());
+        let allow_regex = Arc::new(RegexSet::new());
+        let deny_regex = Arc::new(RegexSet::new());
+        let filter = Arc::new(
+            FilterEngine::new(
+                Arc::clone(&blocklist),
+                Arc::clone(&allowlist),
+                Arc::clone(&denylist),
+            )
+            .with_regex(Arc::clone(&allow_regex), Arc::clone(&deny_regex)),
+        );
+        let resolver = Arc::new(ArcSwap::from_pointee(
+            UpstreamResolver::new(&[upstream_addr.to_string()]).unwrap(),
+        ));
+        let cache = Arc::new(ResponseCache::new(Duration::from_secs(300)));
+        let counters = Arc::new(DnsCounters::new());
+        let block_mode = Arc::new(ArcSwap::from_pointee(BlockMode::Null));
+        let local_records = Arc::new(LocalRecordStore::new());
+        let conditional = Arc::new(ConditionalForwarder::new());
+
+        let handler = QueryHandler::new(
+            filter,
+            resolver,
+            Arc::clone(&cache),
+            counters,
+            block_mode,
+            None,
+            local_records,
+            conditional,
+            false,
+        );
+
+        TestEnv {
+            handler,
+            blocklist,
+            allowlist,
+            denylist,
+            cache,
+            _deny_regex: deny_regex,
+        }
+    }
+
+    fn parse_response(bytes: &[u8]) -> Message {
+        Message::from_bytes(bytes).expect("failed to parse response")
+    }
+
+    fn client_addr() -> SocketAddr {
+        "127.0.0.1:12345".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_blocked_domain_null_mode() {
+        let resp_bytes = build_upstream_response("ads.example.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+        let env = setup_with_upstream(upstream).await;
+
+        let mut set = AHashSet::new();
+        set.insert("ads.example.com".to_string());
+        env.blocklist.swap(set);
+
+        let query = build_query("ads.example.com", RecordType::A);
+        let response = env.handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        // Null mode: should have 0.0.0.0 answer
+        assert!(!msg.answers().is_empty());
+        let answer = &msg.answers()[0];
+        assert_eq!(answer.data().to_string(), "0.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn test_blocked_domain_nxdomain_mode() {
+        let resp_bytes = build_upstream_response("ads.example.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+
+        let blocklist = Arc::new(BlocklistStore::new());
+        let allowlist = Arc::new(DomainSet::new());
+        let denylist = Arc::new(DomainSet::new());
+        let filter = Arc::new(FilterEngine::new(
+            Arc::clone(&blocklist),
+            Arc::clone(&allowlist),
+            Arc::clone(&denylist),
+        ));
+        let resolver = Arc::new(ArcSwap::from_pointee(
+            UpstreamResolver::new(&[upstream.to_string()]).unwrap(),
+        ));
+        let cache = Arc::new(ResponseCache::new(Duration::from_secs(300)));
+        let counters = Arc::new(DnsCounters::new());
+        let block_mode = Arc::new(ArcSwap::from_pointee(BlockMode::Nxdomain));
+        let local_records = Arc::new(LocalRecordStore::new());
+        let conditional = Arc::new(ConditionalForwarder::new());
+
+        let handler = QueryHandler::new(
+            filter, resolver, cache, counters, block_mode, None,
+            local_records, conditional, false,
+        );
+
+        let mut set = AHashSet::new();
+        set.insert("ads.example.com".to_string());
+        blocklist.swap(set);
+
+        let query = build_query("ads.example.com", RecordType::A);
+        let response = handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        assert_eq!(msg.response_code(), ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn test_allowed_domain_forwarded() {
+        let resp_bytes = build_upstream_response("example.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+        let env = setup_with_upstream(upstream).await;
+
+        let query = build_query("example.com", RecordType::A);
+        let response = env.handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert!(!msg.answers().is_empty());
+        assert_eq!(msg.answers()[0].data().to_string(), "1.2.3.4");
+    }
+
+    #[tokio::test]
+    async fn test_allowlist_overrides_blocklist() {
+        let resp_bytes = build_upstream_response("ads.example.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+        let env = setup_with_upstream(upstream).await;
+
+        let mut set = AHashSet::new();
+        set.insert("ads.example.com".to_string());
+        env.blocklist.swap(set);
+        env.allowlist.add("ads.example.com".to_string());
+
+        let query = build_query("ads.example.com", RecordType::A);
+        let response = env.handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        // Should be forwarded, not blocked
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert!(!msg.answers().is_empty());
+        assert_eq!(msg.answers()[0].data().to_string(), "1.2.3.4");
+    }
+
+    #[tokio::test]
+    async fn test_cache_hit() {
+        let resp_bytes = build_upstream_response("cached.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+        let env = setup_with_upstream(upstream).await;
+
+        // First query: should go to upstream
+        let query = build_query("cached.com", RecordType::A);
+        let response1 = env.handler.handle_query(&query, client_addr()).await;
+        let msg1 = parse_response(&response1);
+        assert_eq!(msg1.response_code(), ResponseCode::NoError);
+
+        // Second query: should come from cache
+        let query2 = build_query("cached.com", RecordType::A);
+        let response2 = env.handler.handle_query(&query2, client_addr()).await;
+        let msg2 = parse_response(&response2);
+        assert_eq!(msg2.response_code(), ResponseCode::NoError);
+        assert!(!msg2.answers().is_empty());
+
+        // Verify cache has an entry
+        assert!(env.cache.len() >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_local_dns_priority() {
+        let resp_bytes = build_upstream_response("myserver.home", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+
+        let blocklist = Arc::new(BlocklistStore::new());
+        let allowlist = Arc::new(DomainSet::new());
+        let denylist = Arc::new(DomainSet::new());
+        let filter = Arc::new(FilterEngine::new(
+            Arc::clone(&blocklist),
+            Arc::clone(&allowlist),
+            Arc::clone(&denylist),
+        ));
+        let resolver = Arc::new(ArcSwap::from_pointee(
+            UpstreamResolver::new(&[upstream.to_string()]).unwrap(),
+        ));
+        let cache = Arc::new(ResponseCache::new(Duration::from_secs(300)));
+        let counters = Arc::new(DnsCounters::new());
+        let block_mode = Arc::new(ArcSwap::from_pointee(BlockMode::Null));
+        let local_records = Arc::new(LocalRecordStore::new());
+        let conditional = Arc::new(ConditionalForwarder::new());
+
+        // Add a local DNS record
+        local_records.add(&crate::local_dns::DnsRecordEntry {
+            domain: "myserver.home".to_string(),
+            record_type: "A".to_string(),
+            value: "192.168.1.100".to_string(),
+            ttl: 300,
+        });
+
+        let handler = QueryHandler::new(
+            filter, resolver, cache, counters, block_mode, None,
+            local_records, conditional, false,
+        );
+
+        let query = build_query("myserver.home.", RecordType::A);
+        let response = handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert!(!msg.answers().is_empty());
+        // Local record should return 192.168.1.100, not 1.2.3.4 from upstream
+        assert_eq!(msg.answers()[0].data().to_string(), "192.168.1.100");
+    }
+
+    #[tokio::test]
+    async fn test_denylist_blocks() {
+        let resp_bytes = build_upstream_response("evil.com", RecordType::A, 0);
+        let upstream = start_mock_upstream(resp_bytes).await;
+        let env = setup_with_upstream(upstream).await;
+
+        env.denylist.add("evil.com".to_string());
+
+        let query = build_query("evil.com", RecordType::A);
+        let response = env.handler.handle_query(&query, client_addr()).await;
+        let msg = parse_response(&response);
+
+        // Denylist should block with null response (0.0.0.0)
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert!(!msg.answers().is_empty());
+        assert_eq!(msg.answers()[0].data().to_string(), "0.0.0.0");
+    }
+}

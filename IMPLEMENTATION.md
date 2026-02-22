@@ -232,9 +232,13 @@ Docker: двостадійна збірка — спочатку frontend (trunk
 
 **Cache tests** (4): insert_and_get, expired_entry, evict_expired, len.
 
+**Handler pipeline tests** (7): blocked_domain_null_mode, blocked_domain_nxdomain_mode, allowed_domain_forwarded, allowlist_overrides_blocklist, cache_hit, local_dns_priority, denylist_blocks. Використовують mock UDP upstream сервер.
+
 **Filter engine tests** (4 нових): subdomain_blocked, deny_regex_blocks, allow_regex_overrides_blocklist, allow_regex_overrides_deny_regex.
 
-**Загальна кількість тестів**: 59 (19 dns + 18 filter + 20 gravity + 2 metrics).
+**gRPC integration tests** (9): get_status, get_metrics, allowlist_crud, denylist_crud, deny_regex_crud, local_records_crud, forwarding_rules_crud, cache_flush, block_mode_change. Запускають реальний tonic сервер на `127.0.0.1:0`.
+
+**Загальна кількість тестів**: 75 (26 dns + 18 filter + 20 gravity + 2 metrics + 9 gRPC integration).
 
 ---
 
