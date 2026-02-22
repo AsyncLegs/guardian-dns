@@ -1,7 +1,3 @@
-mod api;
-mod dashboard;
-mod router;
+mod server;
 
-pub mod state;
-
-pub use router::start_web_server;
+pub use server::start_web_server;

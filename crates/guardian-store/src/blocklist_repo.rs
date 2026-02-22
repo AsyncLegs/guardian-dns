@@ -90,4 +90,44 @@ impl GuardianStore {
             .map(|(key, _)| key.strip_prefix(keys::denylist::PREFIX).unwrap_or(&key).to_string())
             .collect())
     }
+
+    // --- Deny regex patterns ---
+
+    pub async fn add_deny_regex(&self, pattern: &str) -> Result<()> {
+        let key = keys::deny_regex::key(pattern);
+        self.put(&key, Vec::new()).await
+    }
+
+    pub async fn remove_deny_regex(&self, pattern: &str) -> Result<()> {
+        let key = keys::deny_regex::key(pattern);
+        self.delete(&key).await
+    }
+
+    pub async fn list_deny_regex(&self) -> Result<Vec<String>> {
+        let pairs = self.scan_prefix(keys::deny_regex::PREFIX).await?;
+        Ok(pairs
+            .into_iter()
+            .map(|(key, _)| key.strip_prefix(keys::deny_regex::PREFIX).unwrap_or(&key).to_string())
+            .collect())
+    }
+
+    // --- Allow regex patterns ---
+
+    pub async fn add_allow_regex(&self, pattern: &str) -> Result<()> {
+        let key = keys::allow_regex::key(pattern);
+        self.put(&key, Vec::new()).await
+    }
+
+    pub async fn remove_allow_regex(&self, pattern: &str) -> Result<()> {
+        let key = keys::allow_regex::key(pattern);
+        self.delete(&key).await
+    }
+
+    pub async fn list_allow_regex(&self) -> Result<Vec<String>> {
+        let pairs = self.scan_prefix(keys::allow_regex::PREFIX).await?;
+        Ok(pairs
+            .into_iter()
+            .map(|(key, _)| key.strip_prefix(keys::allow_regex::PREFIX).unwrap_or(&key).to_string())
+            .collect())
+    }
 }

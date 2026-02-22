@@ -29,46 +29,6 @@
 | `guardian-metrics` | `DnsCounters` — атомарні u64 лічильники для загальних/заблокованих/кешованих/перенаправлених запитів |
 | `guardian-dns` | UDP/TCP слухачі, `QueryHandler` (оркестратор конвеєра), `ResponseCache` (DashMap), `UpstreamResolver`, генератор блокувальних відповідей |
 
-### Конфігурація
-
-Типова конфігурація використовує порт **5353** (не 53), щоб не потребувати прав root під час розробки. Налаштовується через `config/default.toml` або змінні середовища з префіксом `GUARDIAN__`.
-
-### Підтримка форматів файлів
-
-Парсер блоклістів обробляє:
-- Формат hosts-файлу: `0.0.0.0 domain` або `127.0.0.1 domain`
-- Простий список доменів: один домен на рядок
-- Коментарі: рядки, що починаються з `#`, або інлайнові `# коментар` після домену
-- Автоматично пропускає записи localhost
-
-### Тестування
-
-5 юніт-тестів у `guardian-filter`:
-- `test_parse_hosts_format` — парсинг hosts-файлу
-- `test_parse_domain_list` — парсинг простого списку доменів
-- `test_subdomain_matching` — блокування батьківського домену
-- `test_engine_block` — фільтр блокує домени зі списку
-- `test_engine_allow` — фільтр пропускає домени, яких немає у списку
-
-### Ручна перевірка
-
-```bash
-# Запуск сервера (з директорії guardian-dns/)
-cargo run
-
-# Тест дозволеного домену (має повернути реальну IP)
-dig @127.0.0.1 -p 5353 example.com
-
-# Тест заблокованого домену (має повернути 0.0.0.0)
-dig @127.0.0.1 -p 5353 ads.example.com
-
-# Тест блокування піддоменів
-dig @127.0.0.1 -p 5353 sub.doubleclick.net
-
-# Тест TCP
-dig @127.0.0.1 -p 5353 +tcp example.com
-```
-
 ---
 
 ## Фаза 2 — Gravity, Store, gRPC API
@@ -85,97 +45,171 @@ dig @127.0.0.1 -p 5353 +tcp example.com
 
 **TiKV як опціональне сховище**: `GuardianStore` — обгортка навколо `tikv_client::RawClient`. Prefix-based ключі (`guardian:config:*`, `guardian:sources:*`, `guardian:blocklist:*`, `guardian:querylog:*`, `guardian:allowlist:*`, `guardian:denylist:*`). Якщо TiKV недоступний — сервер працює без персистентності (graceful fallback).
 
-**gRPC API через tonic**: Повний `GuardianService` з 17 RPC-методами: статус, метрики, керування джерелами блоклістів, конфігурація, allowlist/denylist, журнал запитів, кеш. Методи, що потребують TiKV, повертають `UNAVAILABLE` якщо store не підключений. Protobuf компілюється через `tonic-build` + `protoc`.
+**gRPC API через tonic**: `GuardianService` з 24 RPC-методами: статус, метрики, керування джерелами блоклістів, конфігурація, allowlist/denylist, журнал запитів, кеш, local DNS records, conditional forwarding, regex patterns, analytics.
 
-**DnsServer::new() став async**: Через підключення до TiKV при ініціалізації.
+---
 
-### Структура крейтів
+## Фаза 3 — Розширені можливості
 
-| Крейт | Призначення |
-|-------|-------------|
-| `guardian-core` | Конфігурація (TOML + env), типи, помилки. Додано: `BlocklistSource`, `SourceFormat`, `StoreConfig`, `ApiConfig` |
-| `guardian-filter` | `BlocklistStore`, `FilterEngine`, парсер блоклістів (незмінений) |
-| `guardian-gravity` | **Новий.** Парсери (hosts, domains, ABP), HTTP-завантажувач (`reqwest`), `GravityService` (fetch → parse → merge → swap) |
-| `guardian-store` | **Новий.** `GuardianStore` (TiKV RawClient), репозиторії для blocklist, config, metrics, query log, allowlist, denylist |
-| `guardian-api` | **Новий.** gRPC-сервер (`tonic`), `GuardianServiceImpl` — повне керування системою |
-| `guardian-metrics` | `DnsCounters`, `CounterSnapshot` |
-| `guardian-dns` | UDP/TCP, `QueryHandler`, `ResponseCache`, `UpstreamResolver`. Тепер запускає gravity + gRPC як додаткові таски |
+### Query Log Retention
 
-### Конфігурація (нові секції)
+Фонова задача в `eviction_task` (кожні 10 хв) викликає `cleanup_query_log()`:
+- Обчислює cutoff nanos на основі `querylog_retention_hours` (за замовчуванням: 720 = 30 днів)
+- Сканує `guardian:querylog:` prefix, видаляє записи з ключем < cutoff
+- Ключі впорядковані за timestamp (zero-padded nanos), тому ітерація зупиняється рано
 
-```toml
-[blocklist]
-file = "config/blocklist.txt"
-refresh_interval_secs = 86400
+### Regex Filtering
 
-[[blocklist.sources]]
-name = "StevenBlack"
-url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
-format = "hosts"
+`RegexSet` — новий тип для зберігання скомпільованих regex-патернів:
+- `ArcSwap<Vec<(String, Regex)>>` — lock-free доступ
+- Методи: `add()` (валідує regex), `remove()`, `matches()`, `list()`, `len()`
+- Інтегрований в `FilterEngine.decide()` pipeline
 
-[store]
-enabled = false
-pd_endpoints = ["127.0.0.1:2379"]
+Pipeline фільтрації:
+1. Allowlist exact match → `Allowlisted`
+2. Allow-regex match → `Allowlisted`
+3. Denylist exact match → `Blocked`
+4. Deny-regex match → `Blocked`
+5. Blocklist lookup → `Blocked`
+6. Default → `Allowed`
 
-[api]
-enabled = true
-listen = "0.0.0.0:50051"
+Regex-патерни зберігаються в TiKV (`guardian:deny_regex:*`, `guardian:allow_regex:*`) та завантажуються при старті.
+
+### CNAME Cloaking Detection
+
+Якщо увімкнено (`cname_cloaking.enabled = true`), QueryHandler перевіряє CNAME-записи у відповіді upstream. Якщо CNAME target знаходиться в blocklist — запит блокується.
+
+### Local DNS Records
+
+`LocalRecordStore` — in-memory сховище для локальних DNS-записів (A, AAAA, CNAME). Зберігаються в TiKV та завантажуються при старті. Мають пріоритет над upstream.
+
+### Conditional Forwarding
+
+`ConditionalForwarder` — маршрутизація DNS-запитів по суфіксу домену до інших серверів. Наприклад, `*.local` → `192.168.1.1:53`.
+
+---
+
+## Фаза 4 — Leptos CSR + gRPC-Web Dashboard
+
+### Архітектурне рішення
+
+**Замінили raw HTML/JS dashboard на Leptos CSR app з gRPC-Web комунікацією.**
+
+**Причини:**
+- Type safety — proto-generated client в Rust/WASM, без ручного JSON парсингу
+- Єдиний API — gRPC обслуговує і CLI, і веб-дашборд
+- Повне управління — всі CRUD операції доступні через той самий gRPC API
+
+### Архітектура
+
+```
+Browser (Leptos WASM) ──gRPC-Web──> tonic server (port 50051)
+          ↑                              ↓
+    static files             GuardianServiceImpl
+    from port 8080
 ```
 
-### Тестування
+- `tonic-web` middleware + CORS на API сервері для gRPC-Web
+- `tonic-web-wasm-client` у фронтенді для gRPC з браузера
+- `rust-embed` у guardian-web вбудовує збілджені файли фронтенду
+- SPA fallback: невідомі шляхи → index.html (Leptos Router обробляє роутинг)
 
-25 тестів загалом:
-- 5 у `guardian-filter` (Фаза 1, незмінені)
-- 20 у `guardian-gravity`:
-  - `parser::hosts` — 5 тестів (hosts-формат, localhost, коментарі, регістр, ігнорування plain)
-  - `parser::domain_list` — 5 тестів (базові домени, інлайн-коментарі, без крапки, регістр)
-  - `parser::abp` — 7 тестів (блокування, виключення, опції, коментарі, element hiding, шляхи, без `^`)
-  - `parser::mod` — 3 тести (автодетект hosts, ABP, domains)
+### Чому окремий проект (не в workspace)
 
-### gRPC перевірка
+Frontend (`frontend/`) компілюється для `wasm32-unknown-unknown`. Cargo workspace вимагає однаковий target для всіх members. Frontend використовує `tonic 0.12 + prost 0.13` (відрізняється від backend `tonic 0.10 + prost 0.12`) — wire protocol сумісний.
+
+### gRPC-Web Layer
+
+```rust
+Server::builder()
+    .accept_http1(true)        // gRPC-Web використовує HTTP/1.1
+    .layer(CorsLayer::new()    // CORS для cross-origin запитів з браузера
+        .allow_origin(Any)
+        .allow_headers(Any)
+        .allow_methods(Any)
+        .expose_headers(["grpc-status", "grpc-message"]))
+    .layer(GrpcWebLayer::new()) // Конвертує gRPC-Web framing ↔ gRPC
+    .add_service(server)
+```
+
+Прозоро для існуючих native gRPC клієнтів (guardian-ctl). Обидва протоколи працюють на одному порті.
+
+### Сторінки дашборду
+
+| Сторінка | Шлях | gRPC методи |
+|----------|------|-------------|
+| Dashboard | `/` | GetStatus, GetMetrics |
+| Lists | `/lists` | ListAllowlist, AddToAllowlist, RemoveFromAllowlist, ListDenylist, ... |
+| Regex | `/regex` | ListDenyRegex, AddDenyRegex, RemoveDenyRegex, ListAllowRegex, ... |
+| Local DNS | `/local-dns` | ListLocalRecords, AddLocalRecord, RemoveLocalRecord |
+| Forwarding | `/forwarding` | ListForwardingRules, AddForwardingRule, RemoveForwardingRule |
+| Queries | `/queries` | GetQueryLog |
+| Analytics | `/analytics` | GetAnalytics |
+| Blocklist | `/blocklist` | ListSources, AddSource, RemoveSource, ForceUpdate |
+| Config | `/config` | GetConfig, SetBlockMode, SetUpstream |
+| Cache | `/cache` | GetCacheStats, FlushCache |
+
+### Build Process
 
 ```bash
-# Запуск сервера
-cargo run
-
-# Статус
-grpcurl -plaintext localhost:50051 guardian.GuardianService/GetStatus
-
-# Метрики
-grpcurl -plaintext localhost:50051 guardian.GuardianService/GetMetrics
-
-# Конфігурація
-grpcurl -plaintext localhost:50051 guardian.GuardianService/GetConfig
-
-# Кеш
-grpcurl -plaintext localhost:50051 guardian.GuardianService/GetCacheStats
-grpcurl -plaintext localhost:50051 guardian.GuardianService/FlushCache
+# Frontend (WASM)
+cd frontend && trunk build --release
+# Backend (embeds frontend/dist/ через rust-embed)
+cd .. && cargo build --release
 ```
 
-### Що далі (Фаза 3)
-
-- `guardian-web`: веб-дашборд (Leptos або Dioxus)
-- DoT/DoH підтримка через `hickory-server`
-- Інтеграція allowlist/denylist у `FilterEngine::decide()`
-- Логування DNS-запитів у TiKV з QueryHandler
-- Метрики Prometheus endpoint
+Docker: двостадійна збірка — спочатку frontend (trunk + wasm32), потім backend.
 
 ---
 
 ## Ключові залежності та версії
 
+### Backend (workspace)
+
 | Залежність | Версія | Використання |
 |------------|--------|--------------|
-| `hickory-proto` | 0.25 | Парсинг/серіалізація DNS-повідомлень |
-| `hickory-resolver` | 0.25 | (зарезервовано для наступних фаз) |
+| `hickory-proto` | 0.25 | Парсинг/серіалізація DNS |
 | `tokio` | 1.x | Асинхронний рантайм |
-| `arc-swap` | 1.x | Lock-free читання блоклісту |
-| `ahash` | 0.8 | Швидкий hash set для блоклісту |
-| `dashmap` | 6.x | Конкурентний кеш відповідей |
-| `config` | 0.14 | Завантаження конфігурації з TOML + змінних середовища |
-| `tracing` | 0.1 | Структуроване логування |
-| `thiserror` / `anyhow` | 2.x / 1.x | Обробка помилок |
-| `reqwest` | 0.12 | HTTP(S)-завантаження блоклістів (rustls-tls) |
-| `tikv-client` | 0.4 | Клієнт для TiKV (RawClient) |
-| `tonic` | 0.10 | gRPC-сервер |
-| `prost` | 0.12 | Protobuf серіалізація |
+| `arc-swap` | 1.x | Lock-free hot path |
+| `ahash` | 0.8 | Швидкий hash set |
+| `dashmap` | 6.x | Конкурентний кеш |
+| `tikv-client` | 0.4 | TiKV persistence |
+| `tonic` | 0.10 | gRPC server |
+| `tonic-web` | 0.10 | gRPC-Web middleware |
+| `prost` | 0.12 | Protobuf |
+| `regex` | 1.x | Regex filtering |
+| `rust-embed` | 8.x | Вбудовування static files |
+| `tower-http` | 0.4 | CORS middleware |
+
+### Frontend (WASM)
+
+| Залежність | Версія | Використання |
+|------------|--------|--------------|
+| `leptos` | 0.7 | UI framework (CSR) |
+| `leptos_router` | 0.7 | Client-side routing |
+| `tonic` | 0.12 | Proto codegen (no transport) |
+| `prost` | 0.13 | Protobuf |
+| `tonic-web-wasm-client` | 0.6 | gRPC-Web from browser |
+| `gloo-timers` | 0.3 | Timer utilities for WASM |
+
+---
+
+## Відомі обмеження / gotchas
+
+1. **TiKV scan limit**: Максимум 10240 записів за один scan. Використання `u32::MAX` призводить до тихих помилок.
+2. **Frontend tonic version**: Frontend використовує tonic 0.12 (не 0.10 як backend), тому що `tonic-web-wasm-client 0.6` потребує http 1.0 types. Wire protocol сумісний.
+3. **gRPC-Web CORS**: Обов'язково expose `grpc-status` та `grpc-message` headers — без цього браузер не бачить gRPC помилки.
+4. **SPA fallback**: guardian-web повертає index.html для будь-якого невідомого шляху, щоб Leptos Router працював коректно.
+
+---
+
+## Порти
+
+| Порт | Сервіс |
+|------|--------|
+| 5353/udp+tcp | DNS |
+| 50051 | gRPC API + gRPC-Web |
+| 8080 | Web dashboard (static files) |
+| 9153 | Prometheus metrics |
+| 853 | DNS over TLS |
+| 443 | DNS over HTTPS |

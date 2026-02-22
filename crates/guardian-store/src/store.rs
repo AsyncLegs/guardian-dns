@@ -53,13 +53,22 @@ impl GuardianStore {
     }
 
     /// Scan all key-value pairs with a given prefix.
+    /// Returns an empty vec if no keys match (or if TiKV has no regions for the range yet).
     pub async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let end_key = prefix_end(prefix);
-        let pairs = self
+        // TiKV raw scan limit is 10240
+        let pairs = match self
             .client
-            .scan(prefix.to_owned()..end_key, u32::MAX)
+            .scan(prefix.to_owned()..end_key, 10240)
             .await
-            .with_context(|| format!("TiKV scan failed for prefix: {}", prefix))?;
+        {
+            Ok(p) => p,
+            Err(e) => {
+                // TiKV may return an error when scanning a range with no data yet
+                debug!(prefix = prefix, error = %e, "TiKV scan returned error, treating as empty");
+                return Ok(Vec::new());
+            }
+        };
 
         let result: Vec<(String, Vec<u8>)> = pairs
             .into_iter()

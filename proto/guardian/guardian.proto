@@ -32,6 +32,27 @@ service GuardianService {
   // Cache
   rpc FlushCache(Empty) returns (Empty);
   rpc GetCacheStats(Empty) returns (CacheStatsResponse);
+
+  // Local DNS records
+  rpc ListLocalRecords(Empty) returns (LocalRecordListResponse);
+  rpc AddLocalRecord(AddLocalRecordRequest) returns (Empty);
+  rpc RemoveLocalRecord(RemoveLocalRecordRequest) returns (Empty);
+
+  // Conditional forwarding
+  rpc ListForwardingRules(Empty) returns (ForwardingRuleListResponse);
+  rpc AddForwardingRule(AddForwardingRuleRequest) returns (Empty);
+  rpc RemoveForwardingRule(RemoveForwardingRuleRequest) returns (Empty);
+
+  // Regex patterns
+  rpc ListDenyRegex(Empty) returns (PatternListResponse);
+  rpc AddDenyRegex(PatternRequest) returns (Empty);
+  rpc RemoveDenyRegex(PatternRequest) returns (Empty);
+  rpc ListAllowRegex(Empty) returns (PatternListResponse);
+  rpc AddAllowRegex(PatternRequest) returns (Empty);
+  rpc RemoveAllowRegex(PatternRequest) returns (Empty);
+
+  // Analytics
+  rpc GetAnalytics(Empty) returns (AnalyticsResponse);
 }
 
 message Empty {}
@@ -136,4 +157,85 @@ message QueryLogResponse {
 
 message CacheStatsResponse {
   uint64 entries = 1;
+}
+
+// --- Local DNS Records ---
+
+message LocalRecordProto {
+  string domain = 1;
+  string record_type = 2;
+  string value = 3;
+  uint32 ttl = 4;
+}
+
+message LocalRecordListResponse {
+  repeated LocalRecordProto records = 1;
+}
+
+message AddLocalRecordRequest {
+  string domain = 1;
+  string record_type = 2;
+  string value = 3;
+  uint32 ttl = 4;
+}
+
+message RemoveLocalRecordRequest {
+  string domain = 1;
+  string record_type = 2;
+}
+
+// --- Conditional Forwarding ---
+
+message ForwardingRuleProto {
+  string domain = 1;
+  repeated string servers = 2;
+}
+
+message ForwardingRuleListResponse {
+  repeated ForwardingRuleProto rules = 1;
+}
+
+message AddForwardingRuleRequest {
+  string domain = 1;
+  repeated string servers = 2;
+}
+
+message RemoveForwardingRuleRequest {
+  string domain = 1;
+}
+
+// --- Regex Patterns ---
+
+message PatternListResponse {
+  repeated string patterns = 1;
+}
+
+message PatternRequest {
+  string pattern = 1;
+}
+
+// --- Analytics ---
+
+message AnalyticsResponse {
+  repeated DomainCount top_blocked_domains = 1;
+  repeated ClientCount top_clients = 2;
+  repeated TimeBucket queries_over_time = 3;
+  uint64 total_queries = 4;
+  uint64 total_blocked = 5;
+}
+
+message DomainCount {
+  string domain = 1;
+  uint64 count = 2;
+}
+
+message ClientCount {
+  string client = 1;
+  uint64 count = 2;
+}
+
+message TimeBucket {
+  uint64 timestamp = 1;
+  uint64 total = 2;
+  uint64 blocked = 3;
 }

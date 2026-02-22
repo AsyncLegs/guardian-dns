@@ -11,11 +11,43 @@ use guardian_filter::{BlocklistStore, DomainSet};
 use guardian_metrics::DnsCounters;
 use guardian_store::GuardianStore;
 
+// Re-export types from guardian-dns that we receive via ServiceState
+// These are passed as trait objects to avoid circular deps.
+
 use crate::proto::guardian_service_server::GuardianService;
 use crate::proto::*;
 
 /// Callback type for swapping upstream resolver at runtime.
 pub type SetUpstreamFn = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
+
+/// Callback types for local DNS records (avoid circular dep on guardian-dns).
+pub type ListLocalRecordsFn = Arc<dyn Fn() -> Vec<LocalRecordInfo> + Send + Sync>;
+pub type AddLocalRecordFn = Arc<dyn Fn(&str, &str, &str, u32) -> bool + Send + Sync>;
+pub type RemoveLocalRecordFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Callback types for conditional forwarding.
+pub type ListForwardingRulesFn = Arc<dyn Fn() -> Vec<ForwardingRuleInfo> + Send + Sync>;
+pub type AddForwardingRuleFn = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
+pub type RemoveForwardingRuleFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Callback types for regex patterns.
+pub type ListRegexFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type AddRegexFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub type RemoveRegexFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Info struct for local DNS record (decoupled from guardian-dns types).
+pub struct LocalRecordInfo {
+    pub domain: String,
+    pub record_type: String,
+    pub value: String,
+    pub ttl: u32,
+}
+
+/// Info struct for forwarding rules.
+pub struct ForwardingRuleInfo {
+    pub domain: String,
+    pub servers: Vec<String>,
+}
 
 /// Shared state for the gRPC service.
 pub struct ServiceState {
@@ -31,6 +63,18 @@ pub struct ServiceState {
     pub force_update_tx: mpsc::Sender<()>,
     pub block_mode: Arc<ArcSwap<BlockMode>>,
     pub set_upstream: SetUpstreamFn,
+    pub list_local_records: ListLocalRecordsFn,
+    pub add_local_record: AddLocalRecordFn,
+    pub remove_local_record: RemoveLocalRecordFn,
+    pub list_forwarding_rules: ListForwardingRulesFn,
+    pub add_forwarding_rule: AddForwardingRuleFn,
+    pub remove_forwarding_rule: RemoveForwardingRuleFn,
+    pub list_deny_regex: ListRegexFn,
+    pub add_deny_regex: AddRegexFn,
+    pub remove_deny_regex: RemoveRegexFn,
+    pub list_allow_regex: ListRegexFn,
+    pub add_allow_regex: AddRegexFn,
+    pub remove_allow_regex: RemoveRegexFn,
 }
 
 pub struct GuardianServiceImpl {
@@ -321,6 +365,269 @@ impl GuardianService for GuardianServiceImpl {
     ) -> Result<Response<CacheStatsResponse>, Status> {
         let entries = (self.state.cache_len)() as u64;
         Ok(Response::new(CacheStatsResponse { entries }))
+    }
+
+    // --- Local DNS Records ---
+
+    async fn list_local_records(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<LocalRecordListResponse>, Status> {
+        let records: Vec<LocalRecordProto> = (self.state.list_local_records)()
+            .into_iter()
+            .map(|r| LocalRecordProto {
+                domain: r.domain,
+                record_type: r.record_type,
+                value: r.value,
+                ttl: r.ttl,
+            })
+            .collect();
+        Ok(Response::new(LocalRecordListResponse { records }))
+    }
+
+    async fn add_local_record(
+        &self,
+        req: Request<AddLocalRecordRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        if !(self.state.add_local_record)(&r.domain, &r.record_type, &r.value, r.ttl) {
+            return Err(Status::invalid_argument(format!(
+                "invalid record: {} {} {}",
+                r.domain, r.record_type, r.value
+            )));
+        }
+
+        // Persist to TiKV
+        if let Some(ref store) = self.state.store {
+            let rec = guardian_store::local_repo::PersistedLocalRecord {
+                domain: r.domain.clone(),
+                record_type: r.record_type.clone(),
+                value: r.value.clone(),
+                ttl: r.ttl,
+            };
+            if let Err(e) = store.save_local_record(&rec).await {
+                warn!(error = %e, "failed to persist local record to TiKV");
+            }
+        }
+
+        info!(domain = %r.domain, rtype = %r.record_type, value = %r.value, "added local DNS record");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_local_record(
+        &self,
+        req: Request<RemoveLocalRecordRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        if !(self.state.remove_local_record)(&r.domain, &r.record_type) {
+            return Err(Status::not_found(format!(
+                "no record found: {} {}",
+                r.domain, r.record_type
+            )));
+        }
+
+        // Persist removal to TiKV
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_local_record(&r.domain, &r.record_type).await {
+                warn!(error = %e, "failed to persist local record removal to TiKV");
+            }
+        }
+
+        info!(domain = %r.domain, rtype = %r.record_type, "removed local DNS record");
+        Ok(Response::new(Empty {}))
+    }
+
+    // --- Conditional Forwarding ---
+
+    async fn list_forwarding_rules(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<ForwardingRuleListResponse>, Status> {
+        let rules: Vec<ForwardingRuleProto> = (self.state.list_forwarding_rules)()
+            .into_iter()
+            .map(|r| ForwardingRuleProto {
+                domain: r.domain,
+                servers: r.servers,
+            })
+            .collect();
+        Ok(Response::new(ForwardingRuleListResponse { rules }))
+    }
+
+    async fn add_forwarding_rule(
+        &self,
+        req: Request<AddForwardingRuleRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        if r.servers.is_empty() {
+            return Err(Status::invalid_argument("at least one server required"));
+        }
+        (self.state.add_forwarding_rule)(&r.domain, &r.servers)
+            .map_err(|e| Status::invalid_argument(e))?;
+
+        // Persist to TiKV
+        if let Some(ref store) = self.state.store {
+            let rule = guardian_store::local_repo::PersistedForwardRule {
+                domain: r.domain.clone(),
+                servers: r.servers.clone(),
+            };
+            if let Err(e) = store.save_forwarding_rule(&rule).await {
+                warn!(error = %e, "failed to persist forwarding rule to TiKV");
+            }
+        }
+
+        info!(domain = %r.domain, servers = ?r.servers, "added conditional forwarding rule");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_forwarding_rule(
+        &self,
+        req: Request<RemoveForwardingRuleRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let r = req.into_inner();
+        if !(self.state.remove_forwarding_rule)(&r.domain) {
+            return Err(Status::not_found(format!("no rule found for: {}", r.domain)));
+        }
+
+        // Persist removal to TiKV
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_forwarding_rule(&r.domain).await {
+                warn!(error = %e, "failed to persist forwarding rule removal to TiKV");
+            }
+        }
+
+        info!(domain = %r.domain, "removed conditional forwarding rule");
+        Ok(Response::new(Empty {}))
+    }
+
+    // --- Deny regex ---
+
+    async fn list_deny_regex(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<PatternListResponse>, Status> {
+        let patterns = (self.state.list_deny_regex)();
+        Ok(Response::new(PatternListResponse { patterns }))
+    }
+
+    async fn add_deny_regex(
+        &self,
+        req: Request<PatternRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let pattern = req.into_inner().pattern;
+        (self.state.add_deny_regex)(&pattern)
+            .map_err(|e| Status::invalid_argument(e))?;
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.add_deny_regex(&pattern).await {
+                warn!(error = %e, "failed to persist deny regex to TiKV");
+            }
+        }
+
+        info!(pattern = %pattern, "added deny regex");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_deny_regex(
+        &self,
+        req: Request<PatternRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let pattern = req.into_inner().pattern;
+        if !(self.state.remove_deny_regex)(&pattern) {
+            return Err(Status::not_found(format!("pattern not found: {}", pattern)));
+        }
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_deny_regex(&pattern).await {
+                warn!(error = %e, "failed to persist deny regex removal to TiKV");
+            }
+        }
+
+        info!(pattern = %pattern, "removed deny regex");
+        Ok(Response::new(Empty {}))
+    }
+
+    // --- Allow regex ---
+
+    async fn list_allow_regex(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<PatternListResponse>, Status> {
+        let patterns = (self.state.list_allow_regex)();
+        Ok(Response::new(PatternListResponse { patterns }))
+    }
+
+    async fn add_allow_regex(
+        &self,
+        req: Request<PatternRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let pattern = req.into_inner().pattern;
+        (self.state.add_allow_regex)(&pattern)
+            .map_err(|e| Status::invalid_argument(e))?;
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.add_allow_regex(&pattern).await {
+                warn!(error = %e, "failed to persist allow regex to TiKV");
+            }
+        }
+
+        info!(pattern = %pattern, "added allow regex");
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn remove_allow_regex(
+        &self,
+        req: Request<PatternRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let pattern = req.into_inner().pattern;
+        if !(self.state.remove_allow_regex)(&pattern) {
+            return Err(Status::not_found(format!("pattern not found: {}", pattern)));
+        }
+
+        if let Some(ref store) = self.state.store {
+            if let Err(e) = store.remove_allow_regex(&pattern).await {
+                warn!(error = %e, "failed to persist allow regex removal to TiKV");
+            }
+        }
+
+        info!(pattern = %pattern, "removed allow regex");
+        Ok(Response::new(Empty {}))
+    }
+
+    // --- Analytics ---
+
+    async fn get_analytics(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<AnalyticsResponse>, Status> {
+        let store = self.require_store()?;
+        let analytics = store
+            .get_analytics(10000)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let resp = AnalyticsResponse {
+            top_blocked_domains: analytics
+                .top_blocked_domains
+                .into_iter()
+                .map(|d| crate::proto::DomainCount { domain: d.domain, count: d.count })
+                .collect(),
+            top_clients: analytics
+                .top_clients
+                .into_iter()
+                .map(|c| crate::proto::ClientCount { client: c.client, count: c.count })
+                .collect(),
+            queries_over_time: analytics
+                .queries_over_time
+                .into_iter()
+                .map(|t| crate::proto::TimeBucket {
+                    timestamp: t.timestamp,
+                    total: t.total,
+                    blocked: t.blocked,
+                })
+                .collect(),
+            total_queries: analytics.total_queries,
+            total_blocked: analytics.total_blocked,
+        };
+        Ok(Response::new(resp))
     }
 }
 

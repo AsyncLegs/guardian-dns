@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
 
@@ -33,8 +33,10 @@ pub async fn run_tcp_listener(
     }
 }
 
-async fn handle_tcp_connection(
-    mut stream: tokio::net::TcpStream,
+/// Handle a DNS-over-TCP connection on any async stream.
+/// Accepts TcpStream directly, or TLS-wrapped streams for DoT.
+pub(crate) async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     src: SocketAddr,
     handler: &QueryHandler,
 ) -> anyhow::Result<()> {

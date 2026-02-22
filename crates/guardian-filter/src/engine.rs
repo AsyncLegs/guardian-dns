@@ -4,6 +4,7 @@ use guardian_core::{FilterDecision, QueryContext};
 use std::sync::Arc;
 
 use crate::blocklist::BlocklistStore;
+use crate::regex_set::RegexSet;
 
 /// A lock-free, atomically swappable domain set for allowlist/denylist.
 pub struct DomainSet {
@@ -47,11 +48,13 @@ impl DomainSet {
 }
 
 /// The filtering engine that decides whether to block or allow a query.
-/// Pipeline: Allowlist → Denylist → Blocklist
+/// Pipeline: Allowlist (exact+regex) → Denylist (exact+regex) → Blocklist
 pub struct FilterEngine {
     blocklist: Arc<BlocklistStore>,
     allowlist: Arc<DomainSet>,
     denylist: Arc<DomainSet>,
+    allow_regex: Arc<RegexSet>,
+    deny_regex: Arc<RegexSet>,
 }
 
 impl FilterEngine {
@@ -64,25 +67,49 @@ impl FilterEngine {
             blocklist,
             allowlist,
             denylist,
+            allow_regex: Arc::new(RegexSet::new()),
+            deny_regex: Arc::new(RegexSet::new()),
         }
     }
 
+    pub fn with_regex(
+        mut self,
+        allow_regex: Arc<RegexSet>,
+        deny_regex: Arc<RegexSet>,
+    ) -> Self {
+        self.allow_regex = allow_regex;
+        self.deny_regex = deny_regex;
+        self
+    }
+
     /// Decide whether to block or allow a query.
-    /// Order: allowlist (bypass) → denylist (force block) → blocklist (block if matched)
+    /// Order: allowlist exact → allow_regex → denylist exact → deny_regex → blocklist
     pub fn decide(&self, ctx: &QueryContext) -> FilterDecision {
-        // 1. Allowlist — always allow, bypass all blocking
+        // 1. Allowlist exact — always allow, bypass all blocking
         if self.allowlist.contains(&ctx.domain) {
             return FilterDecision::Allowlisted;
         }
 
-        // 2. Denylist — force block even if not in blocklist
+        // 2. Allow regex — regex pattern allowlist
+        if self.allow_regex.matches(&ctx.domain) {
+            return FilterDecision::Allowlisted;
+        }
+
+        // 3. Denylist exact — force block even if not in blocklist
         if self.denylist.contains(&ctx.domain) {
             return FilterDecision::Block {
                 reason: format!("domain {} is on denylist", ctx.domain),
             };
         }
 
-        // 3. Blocklist — block if matched (exact or subdomain)
+        // 4. Deny regex — regex pattern denylist
+        if self.deny_regex.matches(&ctx.domain) {
+            return FilterDecision::Block {
+                reason: format!("domain {} matches deny regex", ctx.domain),
+            };
+        }
+
+        // 5. Blocklist — block if matched (exact or subdomain)
         if self.blocklist.is_blocked(&ctx.domain) {
             return FilterDecision::Block {
                 reason: format!("domain {} is on blocklist", ctx.domain),
@@ -102,6 +129,14 @@ impl FilterEngine {
 
     pub fn denylist(&self) -> &DomainSet {
         &self.denylist
+    }
+
+    pub fn allow_regex(&self) -> &RegexSet {
+        &self.allow_regex
+    }
+
+    pub fn deny_regex(&self) -> &RegexSet {
+        &self.deny_regex
     }
 }
 

@@ -8,8 +8,10 @@ members = [
     "crates/guardian-store",
     "crates/guardian-api",
     "crates/guardian-web",
+    "crates/guardian-ctl",
 ]
 resolver = "2"
+exclude = ["frontend"]
 
 [workspace.dependencies]
 # DNS
@@ -35,6 +37,18 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# TLS
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2"
+base64 = "0.22"
+
+# Regex
+regex = "1"
+
 # Errors
 thiserror = "2"
 anyhow = "1"
@@ -49,6 +63,12 @@ tikv-client = "0.4"
 tonic = "0.10"
 prost = "0.12"
 tonic-build = "0.10"
+tonic-web = "0.10"
+tower-http = { version = "0.4", features = ["cors"] }
+http = "0.2"
+
+# Static file embedding
+rust-embed = { version = "8", features = ["compression"] }
 
 # Internal crates
 guardian-core = { path = "crates/guardian-core" }

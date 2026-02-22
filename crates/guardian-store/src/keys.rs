@@ -55,3 +55,36 @@ pub mod denylist {
         format!("{}{}", PREFIX, domain)
     }
 }
+
+pub mod deny_regex {
+    pub const PREFIX: &str = "guardian:deny_regex:";
+
+    pub fn key(pattern: &str) -> String {
+        format!("{}{}", PREFIX, pattern)
+    }
+}
+
+pub mod allow_regex {
+    pub const PREFIX: &str = "guardian:allow_regex:";
+
+    pub fn key(pattern: &str) -> String {
+        format!("{}{}", PREFIX, pattern)
+    }
+}
+
+pub mod local_records {
+    pub const PREFIX: &str = "guardian:localrecord:";
+
+    /// Key format: guardian:localrecord:{domain}:{type}
+    pub fn key(domain: &str, record_type: &str) -> String {
+        format!("{}{}:{}", PREFIX, domain.to_lowercase(), record_type.to_uppercase())
+    }
+}
+
+pub mod forwarding {
+    pub const PREFIX: &str = "guardian:forwarding:";
+
+    pub fn key(domain: &str) -> String {
+        format!("{}{}", PREFIX, domain.to_lowercase())
+    }
+}

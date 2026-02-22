@@ -20,6 +20,7 @@ refresh_interval_secs = 86400
 [store]
 enabled = false
 pd_endpoints = ["127.0.0.1:2379"]
+querylog_retention_hours = 720
 
 [api]
 enabled = true
@@ -37,3 +38,30 @@ listen = "0.0.0.0:9153"
 enabled = false
 queries_per_second = 100
 burst = 150
+
+[cname_cloaking]
+enabled = true
+
+# [[local_dns]]
+# domain = "myserver.home"
+# type = "A"
+# value = "192.168.1.10"
+# ttl = 300
+
+# [[conditional_forwarding]]
+# domain = "local"
+# servers = ["192.168.1.1:53"]
+
+[dot]
+enabled = false
+listen = "0.0.0.0:853"
+# [dot.tls]
+# cert_path = "config/cert.pem"
+# key_path = "config/key.pem"
+
+[doh]
+enabled = false
+listen = "0.0.0.0:443"
+# [doh.tls]
+# cert_path = "config/cert.pem"
+# key_path = "config/key.pem"

@@ -1,0 +1,15 @@
+[package]
+name = "guardian-ctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "guardian-ctl"
+path = "src/main.rs"
+
+[dependencies]
+guardian-api = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }

@@ -9,3 +9,4 @@ arc-swap = { workspace = true }
 ahash = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
+regex = { workspace = true }
