@@ -98,7 +98,7 @@ pub enum SourceFormat {
 #[serde(default)]
 pub struct StoreConfig {
     pub enabled: bool,
-    pub pd_endpoints: Vec<String>,
+    pub db_path: String,
     /// Query log retention in hours. 0 = keep forever. Default: 720 (30 days).
     #[serde(default = "default_querylog_retention")]
     pub querylog_retention_hours: u64,
@@ -112,7 +112,7 @@ impl Default for StoreConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            pd_endpoints: vec!["127.0.0.1:2379".to_string()],
+            db_path: "guardian.db".to_string(),
             querylog_retention_hours: 720,
         }
     }

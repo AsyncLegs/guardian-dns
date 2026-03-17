@@ -64,15 +64,15 @@ impl DnsServer {
         let counters = Arc::new(DnsCounters::new());
         let block_mode = Arc::new(ArcSwap::from_pointee(config.blocking.mode.clone()));
 
-        // Optionally connect to TiKV
+        // Optionally open SQLite store
         let store = if config.store.enabled {
-            match GuardianStore::connect(config.store.pd_endpoints.clone()).await {
+            match GuardianStore::connect_sqlite(&config.store.db_path).await {
                 Ok(s) => {
-                    info!("connected to TiKV store");
+                    info!("opened SQLite store");
                     Some(Arc::new(s))
                 }
                 Err(e) => {
-                    warn!(error = %e, "failed to connect to TiKV, running without persistence");
+                    warn!(error = %e, "failed to open SQLite store, running without persistence");
                     None
                 }
             }
@@ -189,7 +189,7 @@ impl DnsServer {
             force_rx,
         );
 
-        // Load data from TiKV on startup
+        // Load data from store on startup
         if let Some(ref store) = self.store {
             if let Ok(domains) = store.list_allowlist().await {
                 if !domains.is_empty() {
@@ -198,7 +198,7 @@ impl DnsServer {
                         set.insert(d.clone());
                     }
                     self.allowlist.swap(set);
-                    info!(count = domains.len(), "loaded allowlist from TiKV");
+                    info!(count = domains.len(), "loaded allowlist from store");
                 }
             }
             if let Ok(domains) = store.list_denylist().await {
@@ -208,33 +208,33 @@ impl DnsServer {
                         set.insert(d.clone());
                     }
                     self.denylist.swap(set);
-                    info!(count = domains.len(), "loaded denylist from TiKV");
+                    info!(count = domains.len(), "loaded denylist from store");
                 }
             }
 
-            // Load regex patterns from TiKV
+            // Load regex patterns from store
             if let Ok(patterns) = store.list_deny_regex().await {
                 for p in &patterns {
                     if let Err(e) = self.deny_regex.add(p) {
-                        warn!(error = %e, pattern = %p, "failed to load deny regex from TiKV");
+                        warn!(error = %e, pattern = %p, "failed to load deny regex from store");
                     }
                 }
                 if !patterns.is_empty() {
-                    info!(count = patterns.len(), "loaded deny regex from TiKV");
+                    info!(count = patterns.len(), "loaded deny regex from store");
                 }
             }
             if let Ok(patterns) = store.list_allow_regex().await {
                 for p in &patterns {
                     if let Err(e) = self.allow_regex.add(p) {
-                        warn!(error = %e, pattern = %p, "failed to load allow regex from TiKV");
+                        warn!(error = %e, pattern = %p, "failed to load allow regex from store");
                     }
                 }
                 if !patterns.is_empty() {
-                    info!(count = patterns.len(), "loaded allow regex from TiKV");
+                    info!(count = patterns.len(), "loaded allow regex from store");
                 }
             }
 
-            // Load local DNS records from TiKV
+            // Load local DNS records from store
             if let Ok(records) = store.list_local_records().await {
                 for rec in &records {
                     self.local_records.add(&crate::local_dns::DnsRecordEntry {
@@ -245,19 +245,19 @@ impl DnsServer {
                     });
                 }
                 if !records.is_empty() {
-                    info!(count = records.len(), "loaded local DNS records from TiKV");
+                    info!(count = records.len(), "loaded local DNS records from store");
                 }
             }
 
-            // Load conditional forwarding rules from TiKV
+            // Load conditional forwarding rules from store
             if let Ok(rules) = store.list_forwarding_rules().await {
                 for rule in &rules {
                     if let Err(e) = self.conditional.add(&rule.domain, &rule.servers) {
-                        warn!(error = %e, domain = %rule.domain, "failed to load forwarding rule from TiKV");
+                        warn!(error = %e, domain = %rule.domain, "failed to load forwarding rule from store");
                     }
                 }
                 if !rules.is_empty() {
-                    info!(count = rules.len(), "loaded forwarding rules from TiKV");
+                    info!(count = rules.len(), "loaded forwarding rules from store");
                 }
             }
         }

@@ -1,56 +1,57 @@
 services:
-  # ── TiKV Placement Driver ──────────────────────────────────
-  pd:
-    image: pingcap/pd:v8.1.0
-    command:
-      - --name=pd
-      - --client-urls=http://0.0.0.0:2379
-      - --peer-urls=http://0.0.0.0:2380
-      - --advertise-client-urls=http://pd:2379
-      - --advertise-peer-urls=http://pd:2380
-      - --data-dir=/data
-    volumes:
-      - pd-data:/data
+  # ── Nginx Load Balancer ─────────────────────────────────────
+  nginx:
+    image: nginx:alpine
     ports:
-      - "2379:2379"
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:2379/health"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  # ── TiKV Storage Node ──────────────────────────────────────
-  tikv:
-    image: pingcap/tikv:v8.1.0
-    command:
-      - --addr=0.0.0.0:20160
-      - --advertise-addr=tikv:20160
-      - --pd-endpoints=http://pd:2379
-      - --data-dir=/data
-    volumes:
-      - tikv-data:/data
-    depends_on:
-      pd:
-        condition: service_healthy
-
-  # ── Guardian DNS ───────────────────────────────────────────
-  guardian-dns:
-    build: .
-    ports:
-      - "5353:5353/udp"
-      - "5353:5353/tcp"
-      - "50051:50051"
+      - "53:53/udp"
+      - "53:53/tcp"
       - "8080:8080"
+      - "50051:50051"
       - "9153:9153"
     volumes:
-      - ./config:/etc/guardian-dns/config
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - guardian-dns
+      - guardian-web
+      - guardian-api
+    restart: unless-stopped
+
+  # ── DNS (2 replicas) ────────────────────────────────────────
+  guardian-dns:
+    build: .
+    deploy:
+      replicas: 2
+    volumes:
+      - guardian-data:/data
+      - ./config:/etc/guardian-dns/config:ro
     environment:
       - RUST_LOG=info
-      - GUARDIAN_CONFIG=config/docker
-    depends_on:
-      - tikv
+      - GUARDIAN_CONFIG=config/docker-dns
+    restart: unless-stopped
+
+  # ── Web Dashboard (2 replicas) ───────────────────────────────
+  guardian-web:
+    build: .
+    deploy:
+      replicas: 2
+    volumes:
+      - guardian-data:/data
+      - ./config:/etc/guardian-dns/config:ro
+    environment:
+      - RUST_LOG=info
+      - GUARDIAN_CONFIG=config/docker-web
+    restart: unless-stopped
+
+  # ── gRPC API ────────────────────────────────────────────────
+  guardian-api:
+    build: .
+    volumes:
+      - guardian-data:/data
+      - ./config:/etc/guardian-dns/config:ro
+    environment:
+      - RUST_LOG=info
+      - GUARDIAN_CONFIG=config/docker-api
     restart: unless-stopped
 
 volumes:
-  pd-data:
-  tikv-data:
+  guardian-data:

@@ -1,5 +1,5 @@
 # ── Stage 0: Build Frontend (Leptos CSR → WASM) ──────────────
-FROM rust:1.88-bookworm AS frontend-builder
+FROM rust:1.94-bookworm AS frontend-builder
 
 RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
 RUN cargo install trunk --locked && rustup target add wasm32-unknown-unknown
@@ -17,7 +17,7 @@ RUN trunk build --release
 # Output: /app/frontend/dist/
 
 # ── Stage 1: Build Backend ───────────────────────────────────
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.94-bookworm AS builder
 
 # Install protoc (needed by tonic-build)
 RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*

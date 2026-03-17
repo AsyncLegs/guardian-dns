@@ -1,5 +1,4 @@
 pub mod analytics;
-pub mod keys;
 pub mod store;
 pub mod blocklist_repo;
 pub mod config_repo;

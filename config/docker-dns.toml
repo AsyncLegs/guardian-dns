@@ -1,0 +1,46 @@
+# Guardian DNS — DNS role only (replicated)
+
+[dns]
+listen_udp = "0.0.0.0:5353"
+listen_tcp = "0.0.0.0:5353"
+
+[upstream]
+servers = ["1.1.1.1:53", "8.8.8.8:53"]
+
+[blocking]
+mode = "null"
+
+[blocklist]
+file = "config/blocklist.txt"
+refresh_interval_secs = 86400
+
+[store]
+enabled = true
+db_path = "/data/guardian.db"
+querylog_retention_hours = 720
+
+[api]
+enabled = false
+
+[web]
+enabled = false
+
+[metrics]
+enabled = true
+listen = "0.0.0.0:9153"
+
+[rate_limit]
+enabled = false
+queries_per_second = 100
+burst = 150
+
+[cname_cloaking]
+enabled = true
+
+[dot]
+enabled = false
+listen = "0.0.0.0:853"
+
+[doh]
+enabled = false
+listen = "0.0.0.0:443"

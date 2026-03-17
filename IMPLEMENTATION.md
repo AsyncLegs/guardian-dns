@@ -242,6 +242,153 @@ Docker: двостадійна збірка — спочатку frontend (trunk
 
 ---
 
+## Аналіз альтернативних БД для заміни TiKV
+
+### Проблема
+
+TiKV — розподілена KV-БД, яка потребує мінімум 3 процеси для деплою (PD + TiKV node + tikv-server). Це надмірно складно для домашнього DNS-сервера. Потрібна легша альтернатива.
+
+### Критична вимога: Multi-Instance Access
+
+Guardian-DNS може працювати у кількох інстансах одночасно (наприклад, HA-конфігурація або окремі процеси DNS + API). БД **обов'язково** має підтримувати коректний одночасний доступ з кількох процесів.
+
+### Результати бенчмарків серіалізації (baseline)
+
+Виміряний CPU-overhead JSON serde (без I/O), baseline `tikv-baseline`:
+
+| Операція | Час |
+|----------|-----|
+| Serialize `QueryLogEntry` | 131 ns |
+| Deserialize `QueryLogEntry` | 253 ns |
+| Serialize `PersistedLocalRecord` | 62 ns |
+| Serialize `BlocklistSource` | 51 ns |
+| Serialize domain list (10K) | 155 µs |
+| Serialize domain list (100K) | 1.87 ms |
+| Serialize domain list (500K) | 10.5 ms |
+| Deserialize domain list (500K) | 18.3 ms |
+| Analytics aggregation (100 entries) | 5.7 µs |
+| Analytics aggregation (1K entries) | 54 µs |
+| Analytics aggregation (10K entries) | 481 µs |
+
+Серіалізація не є bottleneck — основний час витрачається на I/O до TiKV.
+
+### Профіль навантаження Guardian-DNS
+
+| Операція | Частота | Характер |
+|----------|---------|----------|
+| Write query log entry | Кожен DNS-запит (~100-1000/хв) | Основне навантаження |
+| Scan query log для analytics | По запиту з dashboard | До 10K записів |
+| Save/load blocklist | При оновленні (раз на 24 год) | 500K доменів, ~10-18ms serialize |
+| Config CRUD | Рідко | Поодинокі KV операції |
+
+### Кандидати
+
+#### 1. SQLite (rusqlite)
+
+- **Крейт**: `rusqlite` v0.38 — обгортка навколо C-бібліотеки SQLite
+- **Multi-process**: **Так** — WAL mode підтримує кілька читачів + один writer між процесами через file locks. Найбільш зрілий multi-process механізм серед усіх кандидатів.
+- **Деплой**: Один файл БД, zero-config
+- **Binary size**: ~1 MiB (statically linked C amalgamation)
+- **Memory**: Кілька MB, конфігурується через `PRAGMA cache_size`
+- **Write throughput**: ~3,600 individual writes/sec, ~80K writes/sec у batch (WAL mode). Для домашнього DNS (~1000 req/хв) — більш ніж достатньо.
+- **Read/scan**: Повноцінний SQL — `SELECT * FROM query_log WHERE action='blocked' ORDER BY timestamp DESC LIMIT 100` замість ручної ітерації. Але single-writer lock може блокувати concurrent reads під навантаженням.
+- **ACID**: Повний ACID. Battle-tested десятиліттями.
+- **Cross-platform**: Відмінна (Linux, macOS, Windows, ARM, RPi)
+- **Maintenance**: Дуже активний. SQLite — найпоширеніша БД у світі.
+- **Переваги для Guardian-DNS**: SQL-запити для аналітики (GROUP BY, date ranges, LIKE) — це суттєва перевага. Поточна реалізація scan → deserialize → aggregate в пам'яті замінюється на один SQL-запит.
+- **Недоліки**: C-залежність; SQL overhead для простих KV-операцій; потребує дизайн схеми.
+
+#### 2. RocksDB (rust-rocksdb)
+
+- **Крейт**: `rocksdb` v0.24 — обгортка навколо C++ бібліотеки Facebook
+- **Multi-process**: **Ні** — exclusive file lock. Тільки один процес може відкрити БД. **Не підходить для multi-instance.**
+- **Деплой**: Директорія з SST-файлами + WAL
+- **Binary size**: ~2 MiB (C++ статична лінковка)
+- **Memory**: Важкий — block cache, memtables, bloom filters потребують ретельного тюнінгу; без нього може зайняти сотні MB
+- **Write throughput**: Відмінний для batch writes (LSM-tree оптимізований для запису)
+- **ACID**: Повний ACID з WAL
+- **Cross-platform**: Проблемна крос-компіляція (ARM cross-compile issues, MUSL failures)
+- **Verdict**: **Відхилений** — не підтримує multi-process access; C++ залежність з проблемною крос-компіляцією; overkill для домашнього DNS (TiKV внутрішньо використовує саме RocksDB).
+
+#### 3. sled
+
+- **Крейт**: `sled` v0.34.7
+- **Multi-process**: **Ні** — exclusive file lock. **Не підходить для multi-instance.**
+- **Деплой**: Pure Rust, директорія з файлами
+- **ACID**: Beta-якість. Задокументовані випадки корупції даних при crash.
+- **Maintenance**: **Покинутий** — останній реліз 4+ роки тому. Запланований rewrite (komora/marble) теж застопорився.
+- **Verdict**: **Відхилений** — unmaintained, beta-якість crash safety, не підтримує multi-process.
+
+#### 4. redb
+
+- **Крейт**: `redb` v3.1 — pure Rust embedded KV
+- **Multi-process**: **Ні** — `Database::open()` бере exclusive file lock. Тільки один процес може відкрити БД. **Не підходить для multi-instance.**
+- **Деплой**: Один файл, zero-config
+- **Binary size**: Мінімальний (~171 KiB коду)
+- **Memory**: Легкий — copy-on-write B-trees
+- **Write throughput**: Найкращий серед KV-store для individual writes
+- **ACID**: Повний ACID, copy-on-write дизайн
+- **Cross-platform**: Відмінна (pure Rust)
+- **Maintenance**: Дуже активний
+- **Verdict**: **Відхилений для multi-instance** — відмінний single-process KV store, але exclusive lock робить його непридатним для кількох інстансів Guardian-DNS.
+
+#### 5. LMDB (heed)
+
+- **Крейт**: `heed` v0.22 — Rust-обгортка від Meilisearch навколо C-бібліотеки LMDB
+- **Multi-process**: **Так** — нативна підтримка. Кілька процесів можуть одночасно відкрити одну БД. Множинні читачі + один writer, readers ніколи не блокуються writer-ом і навпаки.
+- **Деплой**: Один файл (`data.mdb` + `lock.mdb`), zero-config
+- **Binary size**: Малий (~40 KiB C-коду LMDB)
+- **Memory**: Мінімальний heap — дані читаються через mmap напряму з файлової системи; OS кешує сторінки автоматично
+- **Write throughput**: Хороший для batch (942ms у бенчмарку redb); single writer — це обмеження, але для DNS workload один writer на запис логу достатньо
+- **Read/scan**: **Найшвидший** серед усіх кандидатів. Random reads: 637ms (single-thread), 125ms (32 threads). Range reads: 565ms. Zero-copy через mmap.
+- **ACID**: Повний ACID. Copy-on-write B+ trees. Battle-tested з 2011 року (OpenLDAP, Meilisearch, Monero).
+- **Cross-platform**: Linux, macOS, Windows, ARM. Не працює на мережевих FS (потребує flock).
+- **Maintenance**: Активний — підтримується командою Meilisearch. LMDB підтримується Symas/OpenLDAP.
+- **Gotchas**: Потрібно задати `map_size` наперед; файл БД тільки росте (compact через копію); stale readers при crash можуть заблокувати reclaim простору (вирішується `mdb_reader_check()`).
+
+### Порівняльна таблиця (тільки multi-process кандидати)
+
+| Критерій | TiKV (поточний) | SQLite (rusqlite) | LMDB (heed) |
+|----------|----------------|-------------------|-------------|
+| **Multi-process** | Так (distributed) | Так (WAL mode) | Так (mmap + flock) |
+| **Деплой** | 3+ процеси, конфігурація | 1 файл, zero-config | 2 файли, zero-config |
+| **Binary size** | N/A (зовнішній) | ~1 MiB | ~40 KiB |
+| **Memory** | Окремі процеси | Кілька MB | OS page cache |
+| **Individual writes** | Network RTT | ~280 µs | ~625 µs |
+| **Range reads (10K)** | Network + scan | SQL query | **Fastest** (zero-copy) |
+| **Аналітика** | scan + deser + aggregate | **SQL** (GROUP BY) | scan + deser + aggregate |
+| **ACID** | Так | Так | Так |
+| **Pure Rust** | Ні | Ні (C) | Ні (C, але ~40 KiB) |
+| **Cross-platform** | Linux only | Відмінна | Добра |
+
+### Рекомендація
+
+З урахуванням вимоги multi-instance access, залишаються **два** реальні кандидати:
+
+**1. SQLite (rusqlite)** — якщо пріоритет на гнучкості аналітики:
+- SQL-запити для dashboard analytics замість ручної агрегації
+- Найзріліший multi-process механізм
+- Write throughput достатній для домашнього DNS
+- Мінус: SQL overhead для простих KV-операцій
+
+**2. LMDB (heed)** — якщо пріоритет на продуктивності read/scan:
+- Найшвидші reads серед усіх кандидатів (zero-copy mmap)
+- Мінімальний memory footprint
+- API найближчий до поточного KV-інтерфейсу GuardianStore (мінімальний рефакторинг)
+- Мінус: аналітика залишається ручною (scan + deserialize + aggregate)
+
+**Рекомендація: SQLite (rusqlite)** як primary candidate. Обґрунтування:
+1. Multi-process доступ — найзріліший і найнадійніший серед усіх кандидатів
+2. SQL аналітика замінює ~100 рядків ручної агрегації в `analytics.rs` на один запит
+3. Query log retention — `DELETE FROM query_log WHERE timestamp < ?` замість scan + delete loop
+4. Dashboard filtering/search — отримуємо "безкоштовно" через WHERE/LIKE
+5. Blocklist storage — нормалізована таблиця замість одного гігантського JSON blob
+6. Широка ecosystem підтримка та документація
+
+Якщо benchmark покаже, що SQLite write latency є bottleneck при високому навантаженні, LMDB — fallback варіант з мінімальним рефакторингом.
+
+---
+
 ## Відомі обмеження / gotchas
 
 1. **TiKV scan limit**: Максимум 10240 записів за один scan. Використання `u32::MAX` призводить до тихих помилок.

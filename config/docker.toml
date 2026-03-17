@@ -19,7 +19,7 @@ refresh_interval_secs = 86400
 
 [store]
 enabled = true
-pd_endpoints = ["pd:2379"]
+db_path = "/data/guardian.db"
 querylog_retention_hours = 720
 
 [api]
